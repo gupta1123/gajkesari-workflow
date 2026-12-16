@@ -1,9 +1,10 @@
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
 import { requireRequestUser } from "@/lib/api/request-auth";
 import { followupsEnabledFor } from "@/lib/followups/access";
+import { balanceHold, type ReminderBucket } from "@/lib/followups/pipeline";
 import { readReminderBills } from "@/lib/followups/live-read";
 import { reminderPreview, submitReminder, templateForRow, WhatsappRejectedError, type SummaryInvoice } from "@/lib/followups/messages";
-import { advanceReminder, customerOutcome, verificationOutcome, VERIFICATION_TTL_MS, type OpenBill, type ReminderStage } from "@/lib/followups/pipeline";
+import { advanceReminder, customerOutcome, verificationOutcome, VERIFICATION_TTL_MS, type ReminderStage } from "@/lib/followups/pipeline";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { browserDatasetIds, resolveTallyTarget } from "@/lib/tally/browser-scope";
 
@@ -80,10 +81,13 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       { connectionId, companyName: row.company_name, financialYear: row.financial_year, companyDatasetId: target.companyDatasetId },
       row.customer
     );
-    const byLedger = (read.byLedger ?? {}) as Record<string, { openBills?: OpenBill[] }>;
+    const byLedger = (read.byLedger ?? {}) as Record<string, ReminderBucket>;
     const openBills = byLedger[row.customer]?.openBills ?? [];
     // A customer reminder re-reads every invoice it lists; paid ones drop out.
-    const outcome = row.kind === "customer"
+    const hold = balanceHold(byLedger[row.customer]);
+    const outcome = hold
+      ? { status: "review", outstanding: null, note: hold, invoices: null }
+      : row.kind === "customer"
       ? customerOutcome(openBills, row.invoices ?? [])
       : { ...verificationOutcome(openBills, row.invoice, row.invoice_date), invoices: null as SummaryInvoice[] | null };
     const now = Date.now();

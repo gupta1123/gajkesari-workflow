@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  advanceReminder, customerOutcome, firstDueAt, validateReminderPlan, verificationOutcome,
+  advanceReminder, balanceHold, customerOutcome, firstDueAt, validateReminderPlan, verificationOutcome,
 } from "./pipeline.ts";
 
 const stage = (over = {}) => ({ name: "Gentle", template: "payment_reminder", delay: 1, every: 2, unit: "days", limit: 2, ...over });
@@ -82,4 +82,21 @@ test("a customer reminder settles when every invoice is paid and parks when they
   const paid = [{ referenceName: "A1", invoiceDate: "2026-08-01", pendingAmount: 0 }];
   assert.equal(customerOutcome(paid, [{ invoice: "A1", invoice_date: "2026-08-01", outstanding: 10 }]).status, "settled");
   assert.equal(customerOutcome([], [{ invoice: "A1", invoice_date: "2026-08-01", outstanding: 10 }]).status, "review");
+});
+
+test("reminders need verified positive balances with no unresolved credit or debit", () => {
+  const balance = { verified: true, hold: null, net: 100, credits: 0 };
+  assert.equal(balanceHold({ balance }), null);
+  assert.match(balanceHold({}), /connector/);
+  assert.match(balanceHold({ balance: { ...balance, entries: [{ history: { difference: 0.01 } }] } }), /adjustments/);
+  for (const change of [{ verified: false }, { credits: 0.01 }, { net: null }, { net: 0 },
+    { net: -1 }, { net: NaN }, { credits: -1 }, { hold: "Review other debit balances" }]) {
+    assert.ok(balanceHold({ balance: { ...balance, ...change } }));
+  }
+});
+
+test("tracking the same bill by voucher number and reference cannot double a reminder", () => {
+  const bill = { referenceName: "INV", voucherNumber: "21", pendingAmount: 100 };
+  const tracked = ["INV", "21"].map(invoice => ({ invoice, invoice_date: null, outstanding: 100 }));
+  assert.equal(customerOutcome([bill], tracked).status, "review");
 });

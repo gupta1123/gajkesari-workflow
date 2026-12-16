@@ -313,3 +313,11 @@
 @media (max-width:900px){.fu .cg{overflow-x:auto}.fu .cg-row,.fu .cg-inv{min-width:760px}}
 
 .fu .chev{color:#a89d8f}.fu .cg-name:hover .chev{color:#2f2924}
+
+.fu .tabs { max-width: 100%; overflow-x: auto; }
+.fu .balance-tools { display: flex; flex-wrap: wrap; gap: 10px; }
+.fu .balance-tools input { background: white; border: 1px solid var(--fu-line); border-radius: 8px; font-size: 13px; padding: 8px 12px; width: min(330px, 100%); }
+
+.fu .balance-summary { display: block; margin: 4px 0 4px auto; padding: 0; border: 0; background: transparent; font: inherit; font-size: 11px; line-height: 1.5; color: #22654f; cursor: pointer; text-align: right; }
+.fu .balance-summary:hover { text-decoration: underline; }
+.fu .balance-tools select { border: 1px solid var(--fu-line); border-radius: 8px; padding: 6px 10px; font-size: 13px; background: white; }

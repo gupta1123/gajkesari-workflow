@@ -1,8 +1,9 @@
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
 import { requireRequestUser } from "@/lib/api/request-auth";
 import { followupsEnabledFor } from "@/lib/followups/access";
-import { customerOutcome, firstDueAt, validateReminderPlan, verificationOutcome, VERIFICATION_TTL_MS, type OpenBill } from "@/lib/followups/pipeline";
+import { customerOutcome, firstDueAt, validateReminderPlan, verificationOutcome, VERIFICATION_TTL_MS } from "@/lib/followups/pipeline";
 import { classifyPaymentNarration, collectionPaymentRequirement } from "@/lib/followups/payment-terms";
+import { balanceHold, type ReminderBucket } from "@/lib/followups/pipeline";
 import { readReminderBills } from "@/lib/followups/live-read";
 import { reminderMessages } from "@/lib/followups/messages";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
@@ -111,7 +112,7 @@ export async function POST(request: Request) {
 
     const customers = [...new Set(invoices.map((i) => String(i.customer ?? "").trim()).filter(Boolean))];
     const read = await readReminderBills(request, scope, customers);
-    const byLedger = (read.byLedger ?? {}) as Record<string, { openBills?: OpenBill[] }>;
+    const byLedger = (read.byLedger ?? {}) as Record<string, ReminderBucket>;
 
     const db = createSupabaseAdminClient();
     const created: string[] = [];
@@ -126,13 +127,15 @@ export async function POST(request: Request) {
         if (name) byCustomer.set(name, [...(byCustomer.get(name) ?? []), input]);
       }
       for (const [customer, group] of byCustomer) {
+        const hold = balanceHold(byLedger[customer]);
+        if (hold) { skipped.push({ invoice: customer, reason: hold }); continue; }
         const phone = tenDigitPhone(group.find((i) => tenDigitPhone(i.recipient))?.recipient);
         if (!phone) { skipped.push({ invoice: customer, reason: "Enter a valid 10-digit WhatsApp number." }); continue; }
         const tracked = group
           .filter((i) => String(i.invoice ?? "").trim())
           .map((i) => ({
             invoice: String(i.invoice).trim(),
-            invoice_date: /^d{4}-d{2}-d{2}$/.test(String(i.invoiceDate ?? "")) ? String(i.invoiceDate) : null,
+            invoice_date: /^\d{4}-\d{2}-\d{2}$/.test(String(i.invoiceDate ?? "")) ? String(i.invoiceDate) : null,
             outstanding: 0,
           }));
         const outcome = customerOutcome(byLedger[customer]?.openBills ?? [], tracked);
@@ -182,6 +185,8 @@ export async function POST(request: Request) {
       const customer = String(input.customer ?? "").trim();
       const invoice = String(input.invoice ?? "").trim();
       const invoiceDate = /^\d{4}-\d{2}-\d{2}$/.test(String(input.invoiceDate ?? "")) ? String(input.invoiceDate) : null;
+      const hold = balanceHold(byLedger[customer]);
+      if (hold) { skipped.push({ invoice: customer + " / " + invoice, reason: hold }); continue; }
       const phone = tenDigitPhone(input.recipient);
       if (!customer || !invoice) { skipped.push({ invoice: invoice || "(blank)", reason: "Customer and invoice are required." }); continue; }
       if (!phone) { skipped.push({ invoice, reason: "Enter a valid 10-digit WhatsApp number." }); continue; }

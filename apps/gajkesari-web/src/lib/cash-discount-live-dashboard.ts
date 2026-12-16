@@ -31,7 +31,24 @@ function contactFields(ledger: LiveLedger) {
   for (const key of ["phone", "email", "contactPerson"]) if (raw[key]) out[key] = raw[key];
   return out;
 }
-type LedgerBucket = { complete?: boolean; openBills?: unknown[]; settledBills?: unknown[] };
+export type InvoiceEvent = {
+  kind: string; number: string | null; type: string; reference: string;
+  date: string | null; amount: number; onAccount?: number; voucherTotal?: number;
+};
+export type InvoiceHistory = {
+  original: number; single: boolean; difference: number; events: InvoiceEvent[];
+};
+export type CustomerBalance = {
+  verified: boolean;
+  hold: string | null;
+  net: number | null;
+  credits: number;
+  ledger: number | null;
+  difference: number | null;
+  onAccount: number;
+  entries: Array<{ tallyDueDate?: string | null; history?: InvoiceHistory | null; kind: string; reference: string | null; number?: string; date: string | null; type: string; amount: number }>;
+};
+type LedgerBucket = { balance?: CustomerBalance; complete?: boolean; openBills?: unknown[]; settledBills?: unknown[] };
 
 // Says how much of the scan came from the connector's local copy of Tally's vouchers.
 function describeCache(cache: { mode?: string; vouchersRead?: number; cachedVouchers?: number } | undefined, customerCount: number) {
@@ -116,7 +133,7 @@ export type LiveOpenBills = { customers: LiveLedger[]; byLedger: Record<string, 
 const readsInFlight = new Map<string, Promise<LiveOpenBills>>();
 
 export function readLiveOpenBills(params: LiveReadParams): Promise<LiveOpenBills> {
-  const key = `${params.connectionId}::${params.companyName}::${params.financialYear ?? ""}`;
+  const key = `${params.analysePath ?? ""}::${params.connectionId}::${params.companyName}::${params.financialYear ?? ""}`;
   const running = readsInFlight.get(key);
   if (running) return running;
   const read = readLiveOpenBillsNow(params).finally(() => readsInFlight.delete(key));
@@ -132,6 +149,7 @@ export function readLiveOpenBills(params: LiveReadParams): Promise<LiveOpenBills
 async function readLiveOpenBillsNow(params: LiveReadParams): Promise<LiveOpenBills> {
   const { connectionId, companyName, signal, onProgress, onScanInfo } = params;
   const financialYear = params.financialYear ?? null;
+  const queryPurpose = params.analysePath === "/api/collections/follow-ups/analyse" ? "followup_balances" : undefined;
   const scope = await loadCustomerScope(connectionId, companyName);
   const dateFrom = financialYearStart(financialYear);
 
@@ -144,7 +162,7 @@ async function readLiveOpenBillsNow(params: LiveReadParams): Promise<LiveOpenBil
   const customers = resolveScopedLedgers({ groups: masters.groups ?? [], ledgers: masters.ledgers ?? [] }, scope) as LiveLedger[];
   if (!customers.length) throw new Error("No customers match the Cash Discount customer scope. Review it in Settings.");
 
-  const byLedger: Record<string, LedgerBucket> = {};
+  const byLedger: Record<string, LedgerBucket> = Object.create(null);
 
   // Preferred: one whole-company read inside the connector. Older connectors
   // reject it immediately, and then we fall back to per-customer batches.
@@ -155,7 +173,7 @@ async function readLiveOpenBillsNow(params: LiveReadParams): Promise<LiveOpenBil
     const read = await withBusyRetry(signal, () => runCashDiscountLiveRequest<{ byLedger?: Record<string, LedgerBucket>; queryDiagnostics?: { evidenceCache?: { mode?: string; vouchersRead?: number; cachedVouchers?: number } } }>({
       connectionId, companyName, financialYear, signal, onProgress,
       operation: "fetch_customer_open_bills",
-      payload: { companyName, financialYear, queryStrategy: "company_scan", ledgerNames: [], scopeLedgerNames: customers.map((customer) => customer.name) },
+      payload: { companyName, financialYear, queryPurpose, queryStrategy: "company_scan", ledgerNames: [], scopeLedgerNames: customers.map((customer) => customer.name) },
     }));
     Object.assign(byLedger, read.byLedger ?? {});
     scanned = true;
@@ -176,7 +194,7 @@ async function readLiveOpenBillsNow(params: LiveReadParams): Promise<LiveOpenBil
     const read = await withBusyRetry(signal, () => runCashDiscountLiveRequest<{ byLedger?: Record<string, LedgerBucket> }>({
       connectionId, companyName, financialYear, signal, onProgress,
       operation: "fetch_customer_open_bills",
-      payload: { companyName, financialYear, ledgerNames, ...(dateFrom ? { dateFrom } : {}) },
+      payload: { companyName, financialYear, queryPurpose, ledgerNames, ...(dateFrom ? { dateFrom } : {}) },
     }));
     Object.assign(byLedger, read.byLedger ?? {});
   }
@@ -207,6 +225,17 @@ async function runLiveCashDiscountDashboard<T>(params: LiveReadParams): Promise<
   const { connectionId, companyName, signal, onProgress } = params;
   const financialYear = params.financialYear ?? null;
   const { customers, byLedger } = await readLiveOpenBills(params);
+  const followUps = params.analysePath === "/api/collections/follow-ups/analyse";
+  const balances: Record<string, CustomerBalance> = Object.create(null);
+  if (followUps) {
+    for (const customer of customers) {
+      const balance = byLedger[customer.name]?.balance;
+      if (!balance) throw new Error("Balance checks require connector 0.1.103 or later. Update the connector and refresh.");
+      const unexplained = balance.entries.some(entry => entry.history && entry.history.difference !== 0);
+      balances[customer.name] = !balance.hold && unexplained
+        ? { ...balance, hold: "Review unexplained invoice adjustments in Tally." } : balance;
+    }
+  }
   onProgress?.("Analysing...");
   const response = await postAnalysis(params.analysePath ?? "/api/collections/live/analyse", signal, {
       connectionId,
@@ -214,13 +243,16 @@ async function runLiveCashDiscountDashboard<T>(params: LiveReadParams): Promise<
       financialYear,
       scan: {
         financialYear,
-        openBillsResult: { result: { byLedger } },
+        openBillsResult: { result: { byLedger: followUps
+          ? Object.fromEntries(Object.entries(byLedger).map(([name, bucket]) => [name, { openBills: bucket.openBills }]))
+          : byLedger } },
         ledgers: customers.map((customer) => ({ name: customer.name, parent: customer.parent ?? null, gstin: customer.gstin ?? null, raw: contactFields(customer) })),
         scanSummary: { complete: true, customerCount: customers.length },
       },
     });
   if (!response.ok) throw new Error(await readError(response));
-  return (await response.json()) as T;
+  const dashboard = await response.json();
+  return (followUps ? { ...dashboard, balances } : dashboard) as T;
 }
 
 /**

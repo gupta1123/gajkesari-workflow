@@ -135,11 +135,18 @@ export type CustomerOutcome = {
  */
 export function customerOutcome(bills: OpenBill[], tracked: TrackedInvoice[]): CustomerOutcome {
   const open: TrackedInvoice[] = [];
+  const seen = new Set<OpenBill>();
   let paid = 0;
   let unclear = 0;
   for (const item of tracked) {
     const result = verificationOutcome(bills, item.invoice, item.invoice_date);
-    if (result.status === "active" && result.outstanding) open.push({ ...item, outstanding: result.outstanding });
+    if (result.status === "active" && result.outstanding) {
+      const bill = bills.find(b => (b.referenceName === item.invoice || b.voucherNumber === item.invoice)
+        && (!item.invoice_date || item.invoice_date === b.invoiceDate))!;
+      if (seen.has(bill)) return { status: "review", outstanding: null, invoices: [], note: "Duplicate invoice. Review in Tally." };
+      seen.add(bill);
+      open.push({ ...item, outstanding: result.outstanding });
+    }
     else if (result.status === "settled") paid += 1;
     else unclear += 1;
   }
@@ -156,4 +163,26 @@ export function customerOutcome(bills: OpenBill[], tracked: TrackedInvoice[]): C
     invoices: open,
     note: dropped ? `${dropped} invoice${dropped === 1 ? "" : "s"} left out: paid or no longer open in Tally.` : null,
   };
+}
+
+export type ReminderBucket = {
+  openBills?: OpenBill[];
+  balance?: {
+    verified: boolean; hold: string | null; net: number | null; credits: number;
+    entries?: Array<{ history?: { difference: number } | null }>;
+  };
+};
+
+export function balanceHold(bucket?: Pick<ReminderBucket, "balance">): string | null {
+  const balance = bucket?.balance;
+  if (!balance) return "Update the Tally connector to 0.1.103 or later and refresh customer balances.";
+  if (balance.verified !== true || !Number.isFinite(balance.net) || !Number.isFinite(balance.credits) || balance.credits < 0) {
+    return "Unable to verify the balance against Tally.";
+  }
+  if (balance.net === null || balance.net <= 0) return "No net amount due.";
+  if (balance.credits > 0) return "Review unapplied credits in Tally.";
+  if (balance.entries?.some(entry => entry.history && entry.history.difference !== 0)) {
+    return "Review unexplained invoice adjustments in Tally.";
+  }
+  return balance.hold || null;
 }

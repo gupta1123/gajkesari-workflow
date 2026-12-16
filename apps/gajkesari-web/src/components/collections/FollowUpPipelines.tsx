@@ -1,14 +1,14 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api-client";
-import { loadLiveCashDiscountDashboard, peekLiveDashboard, type ScanInfo } from "@/lib/cash-discount-live-dashboard";
+import { loadLiveCashDiscountDashboard, peekLiveDashboard, type ScanInfo, type CustomerBalance } from "@/lib/cash-discount-live-dashboard";
 import { resolveTallyConnectionId } from "@/lib/resolve-tally-connection";
 import {
   createPipelines, listPipelines, runPipelineAction,
   type FollowupAttempt, type FollowupPipeline, type PipelineAction, type ReminderMessage, type ReminderStage,
 } from "@/lib/followups-client";
-import { InvoicePanel, type PanelDate, type PanelTone } from "./InvoicePanel";
+import { FollowUpDrawer } from "./FollowUpDrawer";
 import { readCompaniesCache, writeCompaniesCache } from "@/lib/company-cache";
 import "./followups.css";
 
@@ -35,7 +35,7 @@ type DueInvoice = {
   partyEmail?: string | null;
 };
 const FOLLOWUPS_ANALYSE = "/api/collections/follow-ups/analyse";
-type FollowUpPayload = { tabs?: { paymentFollowUps?: DueInvoice[] } };
+type FollowUpPayload = { balances: Record<string, CustomerBalance>; tabs?: { paymentFollowUps?: DueInvoice[] } };
 
 type Tab = "due" | "dues" | "pipelines" | "history";
 type Sort = "priority" | "most_overdue" | "highest" | "oldest" | "customer";
@@ -124,29 +124,6 @@ const isDue = (row: FollowupPipeline) =>
   (row.status === "active" && !!row.next_due_at && Date.parse(row.next_due_at) <= Date.now()) || row.status === "review";
 const isOpen = (row: FollowupPipeline) => !["settled", "finished", "stopped"].includes(row.status);
 
-function billStatus(row: DueInvoice): { label: string; tone: PanelTone } {
-  const part = (row.amountReceived ?? 0) > 0.005;
-  if (kindOf(row) === "unclear") return { label: part ? "Part paid, terms unclear" : "Terms unclear", tone: "warn" };
-  const days = row.ageDays ?? 0;
-  const base = part ? "Part paid" : "Unpaid";
-  if (days > 0) return { label: `${base}, overdue ${days} days`, tone: days > 30 ? "bad" : "warn" };
-  return { label: `${base}, due today`, tone: "quiet" };
-}
-
-// Dates in the order they happened, each saying what it means for collection.
-function billDates(row: DueInvoice): PanelDate[] {
-  const days = row.ageDays ?? 0;
-  const list: PanelDate[] = [{ label: "Invoice date", date: row.linkedInvoiceDate }];
-  if (row.lastReceiptDate) list.push({ label: "Last payment", date: row.lastReceiptDate, tone: "ok" });
-  list.push({
-    label: "Payment due",
-    date: row.dueDate,
-    note: kindOf(row) === "unclear" ? "Due date could not be worked out" : days > 0 ? `${days} day${days === 1 ? "" : "s"} overdue` : "Due today",
-    tone: kindOf(row) === "unclear" ? "warn" : days > 30 ? "bad" : days > 0 ? "warn" : "quiet",
-  });
-  return list.filter((d) => d.date || d.label === "Payment due").sort((x, y) => String(x.date ?? "9999").localeCompare(String(y.date ?? "9999")));
-}
-
 function ageCell(row: DueInvoice) {
   if (kindOf(row) === "unclear") return <span className="muted" title="The invoice narration does not say how this customer pays (advance, same-day or regular credit), so it cannot be judged late. Check it before sending a reminder.">Terms unclear</span>;
   const days = row.ageDays ?? 0;
@@ -212,6 +189,11 @@ export function FollowUpPipelines() {
   const [messages, setMessages] = useState<ReminderMessage[]>([]);
   const [notice, setNotice] = useState<{ tone: "ok" | "warn" | "err"; text: string } | null>(null);
 
+  const [balances, setBalances] = useState<Record<string, CustomerBalance>>({});
+  const [balanceName, setBalanceName] = useState("");
+  const [balanceFilter, setBalanceFilter] = useState("");
+  const [balanceSearch, setBalanceSearch] = useState("");
+  const scanId = useRef(0);
   const [due, setDue] = useState<DueInvoice[]>([]);
   const [scanning, setScanning] = useState(false);
   const [scanLine, setScanLine] = useState("");
@@ -241,6 +223,7 @@ export function FollowUpPipelines() {
   const [enrollError, setEnrollError] = useState("");
 
   // Review & send drawer.
+  const [heldReasons, setHeldReasons] = useState<string[]>([]);
   const [review, setReview] = useState<{ ids: string[]; focus: string; off: Set<string> } | null>(null);
   const [sending, setSending] = useState(false);
   const [busy, setBusy] = useState("");
@@ -303,10 +286,13 @@ export function FollowUpPipelines() {
 
   const scan = useCallback(async () => {
     if (!company) return;
+    const current = ++scanId.current;
     setScanning(true);
     setScanError("");
     setScanLine("Starting...");
     const previous = peekLiveDashboard<FollowUpPayload>({ analysePath: FOLLOWUPS_ANALYSE, connectionId: company.connectionId, companyName: company.companyName, financialYear: company.financialYear });
+    setBalances(previous?.payload.balances ?? {});
+    if (!previous) { setDue([]); setScannedAt(null); }
     if (previous) {
       // Show the last result straight away; Tally is re-read behind it.
       setDue(previous.payload.tabs?.paymentFollowUps ?? []);
@@ -321,20 +307,30 @@ export function FollowUpPipelines() {
         onProgress: setScanLine,
         onScanInfo: setScanInfo,
       });
+      if (current !== scanId.current) return;
+      setBalances(payload.balances);
       setDue(payload.tabs?.paymentFollowUps ?? []);
       setScannedAt(new Date());
       setSelected(new Set());
       setPage(1);
     } catch (error) {
+      if (current !== scanId.current) return;
       setScanError(error instanceof Error ? error.message : "Could not read Tally.");
     } finally {
-      setScanning(false);
-      setScanLine("");
+      if (current === scanId.current) { setScanning(false); setScanLine(""); }
     }
   }, [company?.connectionId, company?.companyName, company?.financialYear]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Opening the page scans once; the connector keeps a saved copy of Tally's vouchers.
-  useEffect(() => { void scan(); }, [scan]);
+  useEffect(() => {
+    setBalanceName("");
+    setSelected(new Set());
+    setEnrolling(null);
+    setReview(null);
+    setBillId("");
+    void scan();
+    return () => { scanId.current++; };
+  }, [scan]);
 
   const pipelineFor = useCallback(
     (row: DueInvoice) => rows.find((p) => p.customer === row.partyLedgerName && isOpen(p) && (
@@ -354,8 +350,20 @@ export function FollowUpPipelines() {
     [rows]
   );
 
+  const matchingCustomers = useMemo(() => {
+    const query = balanceSearch.trim().toLowerCase();
+    return new Set(Object.entries(balances).filter(([name, balance]) => {
+      if (balanceFilter === "Review" && !balance.hold) return false;
+      if (balanceFilter === "Credits" && !balance.credits) return false;
+      if (balanceFilter && !["Review", "Credits"].includes(balanceFilter)
+        && !balance.entries.some(item => item.kind === balanceFilter)) return false;
+      return !query || name.toLowerCase().includes(query) ||
+        balance.entries.some(item => [item.reference, item.number].some(ref => ref?.toLowerCase().includes(query)));
+    }).map(([name]) => name));
+  }, [balances, balanceFilter, balanceSearch]);
+
   const visibleDues = useMemo(() => {
-    const filtered = due.filter((row) => kind === "all" || kindOf(row) === kind);
+    const filtered = due.filter(row => matchingCustomers.has(row.partyLedgerName) && (kind === "all" || kindOf(row) === kind));
     const sorted = [...filtered];
     if (sort === "priority") sorted.sort((a, b) => Math.floor((b.ageDays ?? -1) / 30) - Math.floor((a.ageDays ?? -1) / 30) || b.outstandingAmount - a.outstandingAmount);
     else if (sort === "most_overdue") sorted.sort((a, b) => (b.ageDays ?? -1) - (a.ageDays ?? -1));
@@ -363,7 +371,7 @@ export function FollowUpPipelines() {
     else if (sort === "oldest") sorted.sort((a, b) => String(a.linkedInvoiceDate ?? "9999").localeCompare(String(b.linkedInvoiceDate ?? "9999")));
     else sorted.sort((a, b) => a.partyLedgerName.localeCompare(b.partyLedgerName));
     return sorted;
-  }, [due, kind, sort]);
+  }, [due, kind, sort, matchingCustomers]);
 
   // Invoices with unclear payment terms stay out of customer messages; they need a person's eye first.
   const groups = useMemo(() => {
@@ -378,13 +386,22 @@ export function FollowUpPipelines() {
       group.phone ||= tenDigits(row.partyPhone);
       byName.set(row.partyLedgerName, group);
     }
+    // Keep credit-only customers visible without inventing a collectible invoice.
+    if (kind === "all") {
+      for (const name of matchingCustomers) {
+        if (byName.has(name)) continue;
+        const balance = balances[name];
+        if (!balanceSearch.trim() && balance.verified && !balance.entries.some(e => e.kind !== "Invoice")) continue;
+        byName.set(name, { name, phone: "", invoices: [], total: 0, maxAge: -1, oldest: "9999" });
+      }
+    }
     const list = [...byName.values()];
     if (sort === "highest") list.sort((a, b) => b.total - a.total);
     else if (sort === "oldest") list.sort((a, b) => a.oldest.localeCompare(b.oldest));
     else if (sort === "customer") list.sort((a, b) => a.name.localeCompare(b.name));
     else list.sort((a, b) => Math.floor(b.maxAge / 30) - Math.floor(a.maxAge / 30) || b.total - a.total);
     return list;
-  }, [visibleDues, sort]);
+  }, [visibleDues, sort, kind, matchingCustomers, balances, balanceSearch]);
   const byCustomer = tab === "dues" && view === "customer";
 
   const dueReminders = useMemo(() => rows.filter(isDue), [rows]);
@@ -398,7 +415,7 @@ export function FollowUpPipelines() {
   const pageGroups = byCustomer ? slice(groups) : [];
   const pagePipes = tab === "due" ? slice(dueReminders) : tab === "pipelines" ? slice(rows) : [];
   const pageIds = byCustomer
-    ? pageGroups.map((group) => `c:${group.name}`)
+    ? pageGroups.filter(group => group.invoices.length).map((group) => `c:${group.name}`)
     : tab === "dues" ? pageDues.filter((row) => row.linkedInvoiceNumber).map((row) => row.id) : pagePipes.map((row) => row.id);
 
   const kpis = useMemo(() => {
@@ -527,16 +544,24 @@ export function FollowUpPipelines() {
     if (!targets.length) return;
     setBusy("review");
     say("ok", `Checking ${targets.length} invoice(s) in Tally before review…`);
-    let failed = "";
+    const held: string[] = [];
+    const checked = new Set<string>();
     for (const row of targets) {
-      try { await act(row, "check"); } catch (error) { failed = error instanceof Error ? error.message : "Check failed."; }
+      try {
+        const result = await act(row, "check");
+        if (result.status === "active") checked.add(row.id);
+        else held.push(row.customer + " · " + (result.note || "Check the balance in Tally."));
+      } catch (error) {
+        held.push(row.customer + " · " + (error instanceof Error ? error.message : "Check failed."));
+      }
     }
-    const fresh = await refresh().catch(() => rows);
+    const fresh = await refresh().catch(() => []);
     setBusy("");
-    const ready = fresh.filter((row) => ids.includes(row.id) && row.status === "active");
-    const gone = targets.length - ready.length;
-    if (!ready.length) return say(failed ? "err" : "ok", failed || "Nothing left to send. The checked invoices were paid in full or need review.");
-    say(failed || gone ? "warn" : "ok", gone ? `${gone} paid in full or held for review. Review the remaining ${ready.length}.` : failed || "Checked in Tally.");
+    const ready = fresh.filter(row => checked.has(row.id) && row.status === "active");
+    const summary = held.join(" / ");
+    if (!ready.length) return say("warn", summary || "Refresh and recheck reminders before sending.");
+    say(summary ? "warn" : "ok", summary || "Checked in Tally.");
+    setHeldReasons(held);
     setSelected(new Set());
     setReview({ ids: ready.map((row) => row.id), focus: ready[0].id, off: new Set() });
   };
@@ -546,19 +571,19 @@ export function FollowUpPipelines() {
     const ids = review.ids.filter((id) => !review.off.has(id));
     setSending(true);
     let sent = 0;
-    let failed = "";
+    const failed: string[] = [];
     for (const id of ids) {
       const row = rows.find((p) => p.id === id);
       if (!row) continue;
       try {
         const result = await act(row, "send");
-        if (result.sent) sent += 1; else failed = result.note || "Nothing was sent.";
-      } catch (error) { failed = error instanceof Error ? error.message : "Send failed."; }
+        if (result.sent) sent += 1; else failed.push(row.customer + " · " + (result.note || "Nothing was sent."));
+      } catch (error) { failed.push(row.customer + " · " + (error instanceof Error ? error.message : "Send failed.")); }
       await refresh().catch(() => undefined);
     }
     setSending(false);
     setReview(null);
-    say(failed ? "warn" : "ok", `${sent} message(s) submitted to WhatsApp.${failed ? ` ${failed}` : ""}`);
+    say(failed.length ? "warn" : "ok", `${sent} message(s) submitted to WhatsApp.${failed.length ? " " + failed.join(" / ") : ""}`);
     changeTab("history");
   };
 
@@ -579,21 +604,30 @@ export function FollowUpPipelines() {
   const selectedCount = selected.size;
   const selPipes = rows.filter((row) => selected.has(row.id));
   const selDues = due.filter((row) => selected.has(row.id));
-  const startable = selDues.filter((row) => !pipelineFor(row));
+  const startable = selDues.filter((row) => !pipelineFor(row) && !balances[row.partyLedgerName]?.hold);
   const noPhone = startable.filter((row) => !tenDigits(row.partyPhone)).length;
   const tallyOk = !scanError;
   const messageFor = (key: string | undefined) => messages.find((m) => m.key === key)?.text;
   const detail = rows.find((row) => row.id === detailId);
   const focusRow = review ? rows.find((row) => row.id === review.focus) : undefined;
   const billRow = due.find((row) => row.id === billId);
+  const drawerName = billRow?.partyLedgerName || balanceName;
   const enrollRows = enrolling && !enrolling.customers ? due.filter((row) => enrolling.ids.includes(row.id)) : [];
   const enrollGroups = enrolling?.customers ? groups.filter((group) => enrolling.ids.includes(group.name)) : [];
   const selGroups = groups.filter((group) => selected.has(`c:${group.name}`));
-  const startableGroups = selGroups.filter((group) => !customerPipeline(group.name));
+  const startableGroups = selGroups.filter((group) => group.invoices.length && !customerPipeline(group.name) && !balances[group.name]?.hold);
 
+  const heldSelection = byCustomer
+    ? selGroups.filter(group => balances[group.name]?.hold).map(group => group.name)
+    : selDues.filter(row => balances[row.partyLedgerName]?.hold).map(row => row.partyLedgerName);
   const bulkBar = selectedCount > 0 && !enrolling && (
     <div className="bulkbar">
       <span className="bb-count">{selectedCount} selected</span><span className="bb-sep" />
+      {tab === "dues" && heldSelection.length > 0 && (
+        <button className="bb warn" onClick={() => setBalanceName(heldSelection[0])}>
+          {heldSelection.length} held · Review balance
+        </button>
+      )}
       {byCustomer ? (
         <>
           <button className="bb pri" disabled={!startableGroups.length} onClick={() => openEnrollCustomers(startableGroups.map((group) => group.name), false)}>Start reminders<small>{startableGroups.length}</small></button>
@@ -665,9 +699,9 @@ export function FollowUpPipelines() {
 
         <div className="kpis">
           <div className="kpi"><div className="l">Overdue 1–30 days</div><div className="v">{kpis.early}</div><div className="n">Invoices</div></div>
-          <div className="kpi"><div className="l">Outstanding (excluding review)</div><div className="v" title={money(kpis.amount)}>{shortMoney(kpis.amount)}</div><div className="n">Confirmed invoices</div></div>
+          <div className="kpi"><div className="l">Invoice total before credits</div><div className="v" title={money(kpis.amount)}>{shortMoney(kpis.amount)}</div><div className="n">Confirmed invoices</div></div>
           <div className="kpi"><div className="l">Overdue 31+ days</div><div className="v">{kpis.late}</div><div className="n">Invoices</div></div>
-          <div className="kpi"><div className="l">Needs review</div><div className="v">{kpis.unclear}</div><div className="n">{money(kpis.unclearAmount)} · unclear terms</div></div>
+          <div className="kpi"><div className="l">Unclear payment terms</div><div className="v">{kpis.unclear}</div><div className="n">{money(kpis.unclearAmount)} · unclear terms</div></div>
         </div>
 
         <div className="tabbar">
@@ -686,7 +720,7 @@ export function FollowUpPipelines() {
                   <option value="customer">By customer</option>
                   <option value="invoice">By invoice</option>
                 </select>
-                <select aria-label="Payment type" value={kind} onChange={(e) => { setKind(e.target.value as Kind); setPage(1); }}>
+                <select aria-label="Payment type" value={kind} onChange={(e) => { setKind(e.target.value as Kind); setSelected(new Set()); setPage(1); }}>
                   <option value="all">All payment types</option>
                   {(Object.keys(KIND_LABEL) as Array<keyof typeof KIND_LABEL>).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
                 </select>
@@ -778,34 +812,58 @@ export function FollowUpPipelines() {
         ) : (
           <>
             <p className="footnote">
-              {tab === "dues" && (byCustomer ? "One message per customer lists all their unpaid invoices. Invoices with unclear payment terms are left out." : "Open invoices read from Tally. Select invoices to start reminders in bulk.")}
+              {tab === "dues" && (byCustomer ? "Expand a customer to see overdue invoices. Credits and net balances cover the whole account. Customers without overdue invoices cannot be reminded." : "Open invoices read from Tally. Select invoices to start reminders in bulk.")}
               {tab === "due" && "Reminders that are due now. Tally is checked before each one is sent."}
               {tab === "pipelines" && "Every reminder journey, running or finished. Needs review means Tally shows a change to check before sending; Delivery uncertain means WhatsApp did not confirm the last send."}
               {tab === "history" && "Every WhatsApp reminder, newest first."}
             </p>
+            {tab === "dues" && (
+              <div className="balance-tools">
+                <input type="search" aria-label="Search customer or voucher" placeholder="Search customer or voucher" value={balanceSearch}
+                  onChange={e => { setBalanceSearch(e.target.value); setSelected(new Set()); setPage(1); }} />
+                <select aria-label="Balance type" value={balanceFilter} onChange={e => { setBalanceFilter(e.target.value); setSelected(new Set()); setPage(1); }}>
+                  <option value="">All balances</option>
+                  <option value="Credits">With available credits</option>
+                  {["Advance", "Credit note", "On account", "Other credit", "Other debit", "Review"].map(kind =>
+                    <option key={kind} value={kind}>{kind === "Review" ? "Needs review" : kind}</option>)}
+                </select>
+              </div>
+            )}
             <div className="flat">
               {scanning && tab === "dues" && !due.length ? <div className="skel" /> : byCustomer ? (
                 <div className="cg" role="table" aria-label="Customers with unpaid invoices">
                   <div className="cg-row cg-head" role="row">
                     <input type="checkbox" aria-label="Select all on this page" checked={pageIds.length > 0 && pageIds.every((id) => selected.has(id))} onChange={(e) => togglePage(e.target.checked)} />
-                    <span>Customer</span><span className="r">Invoices</span><span className="r">Outstanding</span><span>Oldest overdue</span><span>Reminders</span>
+                    <span>Customer</span><span className="r">Invoices</span><span className="r">Overdue total</span><span>Oldest overdue</span><span>Reminders</span>
                   </div>
                   {pageGroups.map((group) => {
+                    const balance = balances[group.name];
                     const pipe = customerPipeline(group.name);
+                    const hasInvoices = group.invoices.length > 0;
                     const open = opened.has(group.name);
                     return (
                       <div key={group.name} className={`cg-group${open ? " open" : ""}`}>
                         <div className="cg-row" role="row">
-                          <input type="checkbox" aria-label={`Select ${group.name}`} checked={selected.has(`c:${group.name}`)} onChange={(e) => toggle(`c:${group.name}`, e.target.checked)} />
-                          <button className="cg-name" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} invoices of ${group.name}`}
+                          <input type="checkbox" disabled={!hasInvoices} aria-label={`Select ${group.name}`} checked={selected.has(`c:${group.name}`)} onChange={(e) => toggle(`c:${group.name}`, e.target.checked)} />
+                          {!hasInvoices ? (
+                            <button className="cg-name" onClick={() => setBalanceName(group.name)}>
+                              <span><b>{group.name}</b><small>{balance.entries.length ? "Balance only" : "No open items"}</small></span>
+                            </button>
+                          ) : <button className="cg-name" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} invoices of ${group.name}`}
                             onClick={() => setOpened((current) => { const next = new Set(current); if (open) next.delete(group.name); else next.add(group.name); return next; })}>
                             <svg className="chev" width="10" height="10" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
                             <span><b title={group.name}>{group.name}</b>{!group.phone && <small>No contact on file</small>}</span>
-                          </button>
+                          </button>}
                           <span className="r num">{group.invoices.length}</span>
-                          <span className="r num">{money(group.total)}</span>
-                          <span>{group.maxAge > 0 ? <span className={group.maxAge > 30 ? "age-bad" : "age-warn"}>{group.maxAge} days</span> : "Due today"}{group.oldest !== "9999" && <small className="csub">oldest invoice {fmtDate(group.oldest)}</small>}</span>
-                          <span>{pipe
+                          <span className="r num">{hasInvoices ? money(group.total) : "—"}
+                            <button className="balance-summary" onClick={() => setBalanceName(group.name)}>
+                              {balance.verified ? <>Credits {money(balance.credits)}<br />Net {signedMoney(balance.net)}</> : "Unverified balance"}
+                            </button>
+                          </span>
+                          <span>{!hasInvoices ? "—" : group.maxAge > 0 ? <span className={group.maxAge > 30 ? "age-bad" : "age-warn"}>{group.maxAge} days</span> : "Due today"}{group.oldest !== "9999" && <small className="csub">oldest invoice {fmtDate(group.oldest)}</small>}</span>
+                          <span>{!hasInvoices || balance.hold
+                            ? <button className="btn" onClick={() => group.invoices.length === 1 ? setBillId(group.invoices[0].id) : setBalanceName(group.name)}>Review balance</button>
+                            : pipe
                             ? <span className="pill pill-stone">{STATUS_LABEL[pipe.status]}</span>
                             : <button className="btn" onClick={() => openEnrollCustomers([group.name], false)}>Remind customer</button>}</span>
                         </div>
@@ -816,7 +874,7 @@ export function FollowUpPipelines() {
                                 <span className="cg-invno">{row.linkedInvoiceNumber}<small>{fmtDate(row.linkedInvoiceDate)}</small></span>
                                 <span className="r num">{money(row.outstandingAmount)}</span>
                                 <span>{ageCell(row)}</span>
-                                {(row.amountReceived ?? 0) > 0.005 && <span className="pill pill-amber">Part paid</span>}
+                                {(row.amountReceived ?? 0) > 0.005 && <span className="pill pill-amber">Part settled</span>}
                               </button>
                             ))}
                           </div>
@@ -842,10 +900,16 @@ export function FollowUpPipelines() {
                           <td><input type="checkbox" aria-label={`Select ${row.linkedInvoiceNumber}`} disabled={!row.linkedInvoiceNumber} checked={selected.has(row.id)} onChange={(e) => toggle(row.id, e.target.checked)} /></td>
                           <td><span className="cname" title={row.partyLedgerName}>{row.partyLedgerName}</span>{!phone && <span className="csub">No contact on file</span>}</td>
                           <td>{row.linkedInvoiceNumber ? <button className="lnk" style={{ textDecoration: "none" }} onClick={() => setBillId(row.id)}>{row.linkedInvoiceNumber}</button> : "—"}<span className="csub">{fmtDate(row.linkedInvoiceDate)}</span></td>
-                          <td className="r num">{money(row.outstandingAmount)}</td>
+                          <td className="r num">{money(row.outstandingAmount)}
+                            <button className="balance-summary" onClick={() => setBalanceName(row.partyLedgerName)}>
+                              {balances[row.partyLedgerName]?.verified ? <>Customer credits<br />{money(balances[row.partyLedgerName].credits)}</> : "Unverified balance"}
+                            </button>
+                          </td>
                           <td title={kindOf(row) === "unclear" ? "The invoice narration does not say the payment terms." : undefined}>{KIND_LABEL[kindOf(row)]}</td>
                           <td>{ageCell(row)}</td>
-                          <td>{pipe
+                          <td>{balances[row.partyLedgerName]?.hold
+                            ? <button className="btn" onClick={() => setBillId(row.id)}>Review balance</button>
+                            : pipe
                             ? <span className="pill pill-stone">{STATUS_LABEL[pipe.status]}</span>
                             : <button className="btn" disabled={!row.linkedInvoiceNumber} onClick={() => openEnroll([row.id], false)}>Start reminders</button>}</td>
                         </tr>
@@ -894,7 +958,8 @@ export function FollowUpPipelines() {
                         <td>{row.next_due_at ? fmtDateTime(row.next_due_at) : <span className="muted">None</span>}</td>
                         <td>
                           <span title={STATUS_HELP[row.status]} className={`pill ${row.status === "settled" || row.status === "active" ? "pill-green" : row.status === "review" || row.status === "uncertain" || row.status === "sending" ? "pill-amber" : row.status === "stopped" ? "pill-red" : "pill-stone"}`}>{STATUS_LABEL[row.status]}</span>{row.note && <span className="snote">{row.note}</span>}
-                          {row.note && <span className="snote">{row.note}</span>}
+                          {row.status === "review" && balances[row.customer] &&
+                            <button className="lnk" onClick={() => setBalanceName(row.customer)}>Review balance</button>}
                         </td>
                         <td>
                           <div style={{ display: "flex", gap: 6, alignItems: "center", position: "relative" }}>
@@ -941,29 +1006,21 @@ export function FollowUpPipelines() {
         )}
       </div>
 
-      {billRow && (
-        <InvoicePanel
-          invoice={billRow.linkedInvoiceNumber ?? "Invoice"}
-          customer={billRow.partyLedgerName}
-          status={billStatus(billRow)}
-          invoiceAmount={billRow.originalInvoiceAmount}
-          received={billRow.amountReceived ?? Math.max(billRow.originalInvoiceAmount - billRow.outstandingAmount, 0)}
-          outstanding={billRow.outstandingAmount}
-          dates={billDates(billRow)}
-          receipts={(billRow.receipts ?? []).map((r) => ({ date: r.date, amount: r.amount, reference: [r.voucherType, r.voucherNumber].filter(Boolean).join(" ") || null }))}
-          facts={[
-            { label: "Payment terms", value: KIND_LABEL[kindOf(billRow)] },
-            { label: "WhatsApp", value: tenDigits(billRow.partyPhone) ? maskPhone(`91${tenDigits(billRow.partyPhone)}`) : "No number on file" },
-            ...(billRow.partyEmail ? [{ label: "Email", value: billRow.partyEmail }] : []),
-            { label: "Reminders", value: pipelineFor(billRow) ? STATUS_LABEL[pipelineFor(billRow)!.status] : "Not started" },
-          ]}
-          narration={billRow.narration}
-          onClose={() => setBillId("")}
-        >
-          {!pipelineFor(billRow) && billRow.linkedInvoiceNumber && (
-            <button className="btn primary" onClick={() => { setBillId(""); openEnroll([billRow.id], false); }}>Start reminders</button>
-          )}
-        </InvoicePanel>
+      {drawerName && balances[drawerName] && (
+        <FollowUpDrawer key={billRow?.id ?? drawerName}
+          name={drawerName} balance={balances[drawerName]} checked={scannedAt}
+          busy={scanning} error={scanError} refresh={scan}
+          close={() => { setBalanceName(""); setBillId(""); }}
+          invoice={billRow ? {
+            reference: billRow.linkedInvoiceNumber ?? "Invoice", date: billRow.linkedInvoiceDate,
+            outstanding: billRow.outstandingAmount, dueDate: billRow.dueDate, age: billRow.ageDays,
+            terms: KIND_LABEL[kindOf(billRow)], narration: billRow.narration,
+            phone: tenDigits(billRow.partyPhone) ? maskPhone(`91${tenDigits(billRow.partyPhone)}`) : "No number on file",
+            email: billRow.partyEmail, tracking: pipelineFor(billRow) ? STATUS_LABEL[pipelineFor(billRow)!.status] : "Not started",
+          } : undefined}
+          start={billRow && !pipelineFor(billRow) && billRow.linkedInvoiceNumber
+            ? () => { setBillId(""); openEnroll([billRow.id], false); } : undefined}
+        />
       )}
 
       {review && focusRow && (
@@ -971,7 +1028,7 @@ export function FollowUpPipelines() {
           <div className="scrim" onClick={() => !sending && setReview(null)} />
           <aside className="panel" role="dialog" aria-label="Review and send">
             <div className="panel-h">
-              <div><h2>Review &amp; send</h2><p>{review.ids.length} reminder{review.ids.length === 1 ? "" : "s"} ready to send · checked in Tally just now</p></div>
+              <div>{heldReasons.length > 0 && <p role="status">Held for review · {heldReasons.join(" / ")}</p>}<h2>Review &amp; send</h2><p>{review.ids.length} reminder{review.ids.length === 1 ? "" : "s"} ready to send · checked in Tally just now</p></div>
               <button className="icon-btn" aria-label="Close" disabled={sending} onClick={() => setReview(null)}>×</button>
             </div>
             <div className="panel-b">
@@ -1031,6 +1088,7 @@ export function FollowUpPipelines() {
                 <div><dt>Plan</dt><dd>{detail.plan_name}</dd></div>
               </dl>
               {detail.note && <div className="alert">{detail.note}</div>}
+              {balances[detail.customer] && <button className="lnk" onClick={() => setBalanceName(detail.customer)}>Review balance</button>}
               {(() => {
                 const mine = attempts.filter((a) => a.pipeline_id === detail.id);
                 const shown = mine.find((a) => a.id === detailAttemptId) ?? mine.find((a) => a.status === "accepted") ?? mine[0];
@@ -1069,4 +1127,9 @@ export function FollowUpPipelines() {
       )}
     </div>
   );
+}
+
+function signedMoney(value: number | null) {
+  if (value === null) return "Unverified";
+  return money(Math.abs(value)) + (value < 0 ? " Cr" : value > 0 ? " Dr" : "");
 }

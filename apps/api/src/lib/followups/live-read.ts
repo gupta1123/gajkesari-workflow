@@ -59,6 +59,7 @@ export function readReminderBills(request: Request, scope: ReminderScope, ledger
             payload: {
               companyName: scope.companyName,
               financialYear: scope.financialYear,
+              queryPurpose: "followup_balances",
               ledgerNames: [...new Set(Array.isArray(ledger) ? ledger : [ledger])],
             },
           }));

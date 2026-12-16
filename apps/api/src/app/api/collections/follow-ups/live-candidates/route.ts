@@ -4,6 +4,7 @@ import { followupsEnabledFor } from "@/lib/followups/access";
 import {
   buildFollowUpCandidates, ledgersOutsideScope, MAX_LEDGERS_PER_READ, normalizeLedgerNames, type LiveBill,
 } from "@/lib/followups/candidates";
+import { balanceHold, type ReminderBucket } from "@/lib/followups/pipeline";
 import { readReminderBills } from "@/lib/followups/live-read";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { resolveTallyTarget } from "@/lib/tally/browser-scope";
@@ -51,9 +52,10 @@ export async function POST(request: Request) {
       { connectionId, companyName, financialYear, companyDatasetId: target.companyDatasetId },
       ledgers
     );
-    const byLedger = (read.byLedger ?? {}) as Record<string, { openBills?: LiveBill[] }>;
+    const byLedger = (read.byLedger ?? {}) as Record<string, { openBills?: LiveBill[]; balance?: ReminderBucket["balance"] }>;
     const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
-    return jsonWithCors(request, { today, candidates: buildFollowUpCandidates(byLedger, today) });
+    const eligible = Object.entries(byLedger).filter(([, bucket]) => !balanceHold(bucket));
+    return jsonWithCors(request, { today, candidates: buildFollowUpCandidates(Object.fromEntries(eligible), today) });
   } catch (error) {
     console.error("POST /api/collections/follow-ups/live-candidates", error);
     return jsonWithCors(request, { error: error instanceof Error ? error.message : "Internal server error" }, { status: 500 });
