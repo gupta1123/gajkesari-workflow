@@ -17,6 +17,7 @@ function fixture({priorMissing=false,freshStatus='missing',billsAvailable=true,d
   const state={allocations:{deleted:oldDraft},requests:[],allocated:[],banner:null,errors:[],matching:false};
   const data={openBills:[{referenceName:'INV-1',pendingAmount:10000}],existingAdvances:[]};
   const context={
+    duplicateResolutions:{},
     previewExtractionIncomplete:false,commandConnection:{id:'live'},validTransactions:rows,ledgerMasters:[],
     pendingBillEligibleTransactions:priorMissing?[rows[0]]:[],
     matchAbortRef:{current:null},lastLiveTallyCheckAtRef:{current:0},AbortController,
@@ -44,6 +45,7 @@ function fixture({priorMissing=false,freshStatus='missing',billsAvailable=true,d
 
 test('first recheck prepares a deleted payment even when every previous voucher was found',async()=>{
   const f=fixture();await f.run();
+  assert.deepEqual(f.state.requests[0].duplicateDecisions,{});
   assert.deepEqual(f.state.requests[0].billEligibleTransactionIds,['deleted','existing']);
   assert.equal(f.state.requests[0].asOfDate,'2026-10-25');
   assert.deepEqual(f.state.allocated,['deleted']);
