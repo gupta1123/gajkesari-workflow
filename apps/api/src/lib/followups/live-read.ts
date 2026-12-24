@@ -13,7 +13,8 @@ export type ReminderScope = {
  * read-only `fetch_customer_open_bills` operation is used unchanged; this module
  * only adds a server-side client for it.
  */
-export function readReminderBills(request: Request, scope: ReminderScope, ledger: string | string[]) {
+export function readReminderBills(request: Request, scope: ReminderScope, ledger: string | string[],
+  queryPurpose: "followup_balances" | "cd_balances" = "followup_balances") {
   const configured = process.env.CASH_DISCOUNT_GATEWAY_URL || (process.env.NODE_ENV !== "production" ? "ws://127.0.0.1:3002/" : "");
   if (!configured) throw new Error("The follow-up Tally gateway is not configured.");
   const token = request.headers.get("authorization")?.replace(/^Bearer\s+/i, "");
@@ -36,7 +37,7 @@ export function readReminderBills(request: Request, scope: ReminderScope, ledger
     };
     const timer = setTimeout(
       () => finish(new Error("Tally verification timed out. Try again when the connector is ready.")),
-      60_000
+      14_000
     );
     socket.addEventListener("open", () =>
       socket.send(JSON.stringify({
@@ -59,7 +60,7 @@ export function readReminderBills(request: Request, scope: ReminderScope, ledger
             payload: {
               companyName: scope.companyName,
               financialYear: scope.financialYear,
-              queryPurpose: "followup_balances",
+              queryPurpose,
               ledgerNames: [...new Set(Array.isArray(ledger) ? ledger : [ledger])],
             },
           }));

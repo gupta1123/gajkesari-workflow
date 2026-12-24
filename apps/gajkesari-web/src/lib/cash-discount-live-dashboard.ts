@@ -38,7 +38,10 @@ export type InvoiceEvent = {
 export type InvoiceHistory = {
   original: number; single: boolean; difference: number; events: InvoiceEvent[];
 };
+export type AllocationSuggestion = { reference: string; date: string; amount: number };
+export type SettlementCheck = { verified: boolean; credits: number; reason: string | null; suggestions: AllocationSuggestion[] };
 export type CustomerBalance = {
+  suggestions?: AllocationSuggestion[];
   verified: boolean;
   hold: string | null;
   net: number | null;
@@ -48,7 +51,7 @@ export type CustomerBalance = {
   onAccount: number;
   entries: Array<{ tallyDueDate?: string | null; history?: InvoiceHistory | null; kind: string; reference: string | null; number?: string; date: string | null; type: string; amount: number }>;
 };
-type LedgerBucket = { balance?: CustomerBalance; complete?: boolean; openBills?: unknown[]; settledBills?: unknown[] };
+type LedgerBucket = { settlementCheck?: SettlementCheck; balance?: CustomerBalance; complete?: boolean; openBills?: unknown[]; settledBills?: unknown[] };
 
 // Says how much of the scan came from the connector's local copy of Tally's vouchers.
 function describeCache(cache: { mode?: string; vouchersRead?: number; cachedVouchers?: number } | undefined, customerCount: number) {
@@ -68,7 +71,12 @@ async function withBusyRetry<T>(signal: AbortSignal | undefined, run: () => Prom
     } catch (error) {
       const busy = error instanceof Error && /tally is busy/i.test(error.message);
       if (!busy || attempt >= 8) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 5000));
+      await new Promise<void>((resolve, reject) => {
+        if (signal?.aborted) { reject(signal.reason ?? new DOMException("Aborted", "AbortError")); return; }
+        const onAbort = () => { clearTimeout(timer); reject(signal?.reason ?? new DOMException("Aborted", "AbortError")); };
+        const timer = setTimeout(() => { signal?.removeEventListener("abort", onAbort); resolve(); }, 5000);
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
       signal?.throwIfAborted();
     }
   }
@@ -90,29 +98,185 @@ export async function loadCustomerScope(connectionId: string, companyName: strin
 }
 
 // Tally answers one request at a time, so a second scan for the same company
-// (a refresh click racing the page load) would only queue behind the first and
-// fail with "Tally is busy". Callers share the scan that is already running.
-const scansInFlight = new Map<string, Promise<unknown>>();
+// (a refresh click, StrictMode remount, or cache-to-live company update racing
+// the initial load) shares the scan that is already running. Each caller keeps
+// its own AbortSignal so one caller cancelling never poisons another caller.
+type SharedEntry<T> = {
+  promise: Promise<T>;
+  controller: AbortController;
+  waiters: number;
+  cancelTimer?: ReturnType<typeof setTimeout>;
+  progressListeners: Set<(message: string) => void>;
+  scanInfoListeners: Set<(info: ScanInfo) => void>;
+  lastProgress?: string;
+  lastScanInfo?: ScanInfo;
+};
+
+const scansInFlight = new Map<string, SharedEntry<unknown>>();
 
 // The last finished result per company, kept in memory only (never written to
 // browser storage), so reopening a page shows it at once while Tally is re-read.
+const MAX_LAST_RESULTS = 2;
 const lastResults = new Map<string, { at: number; payload: unknown }>();
 const scanKey = (params: Pick<LiveReadParams, "analysePath" | "connectionId" | "companyName" | "financialYear">) =>
   `${params.analysePath ?? ""}::${params.connectionId}::${params.companyName}::${params.financialYear ?? ""}`;
+
+function setLastResult(key: string, payload: unknown) {
+  if (lastResults.has(key)) lastResults.delete(key);
+  lastResults.set(key, { at: Date.now(), payload });
+  while (lastResults.size > MAX_LAST_RESULTS) {
+    const oldest = lastResults.keys().next().value;
+    if (oldest !== undefined) lastResults.delete(oldest);
+  }
+}
 
 export function peekLiveDashboard<T>(params: Pick<LiveReadParams, "analysePath" | "connectionId" | "companyName" | "financialYear">) {
   return (lastResults.get(scanKey(params)) as { at: number; payload: T } | undefined) ?? null;
 }
 
+export function clearLiveDashboardCache(connectionId?: string, companyName?: string) {
+  if (!connectionId && !companyName) {
+    lastResults.clear();
+    recentMastersCache.clear();
+    return;
+  }
+  const needle = `::${connectionId ?? ""}::${companyName ?? ""}`;
+  for (const key of [...lastResults.keys()]) {
+    if (key.includes(needle)) lastResults.delete(key);
+  }
+  if (connectionId && companyName) {
+    recentMastersCache.delete(`${connectionId}::${companyName}`);
+  }
+}
+
+function runSharedInFlight<T>(
+  map: Map<string, SharedEntry<unknown>>,
+  key: string,
+  params: LiveReadParams,
+  start: (shared: SharedEntry<T>) => Promise<T>,
+): Promise<T> {
+  let entry = map.get(key) as SharedEntry<T> | undefined;
+  if (entry?.controller.signal.aborted) {
+    map.delete(key);
+    entry = undefined;
+  }
+  if (!entry) {
+    const controller = new AbortController();
+    const created: SharedEntry<T> = {
+      promise: null as unknown as Promise<T>,
+      controller,
+      waiters: 0,
+      progressListeners: new Set(),
+      scanInfoListeners: new Set(),
+    };
+    created.promise = start(created).finally(() => {
+      if (created.cancelTimer !== undefined) {
+        clearTimeout(created.cancelTimer);
+        created.cancelTimer = undefined;
+      }
+      if (map.get(key) === created) map.delete(key);
+    });
+    created.promise.catch(() => undefined);
+    map.set(key, created as SharedEntry<unknown>);
+    entry = created;
+  }
+
+  if (entry.cancelTimer !== undefined) {
+    clearTimeout(entry.cancelTimer);
+    entry.cancelTimer = undefined;
+  }
+
+  const shared = entry;
+  shared.waiters += 1;
+  if (params.onProgress) {
+    shared.progressListeners.add(params.onProgress);
+    if (shared.lastProgress) params.onProgress(shared.lastProgress);
+  }
+  if (params.onScanInfo) {
+    shared.scanInfoListeners.add(params.onScanInfo);
+    if (shared.lastScanInfo) params.onScanInfo(shared.lastScanInfo);
+  }
+
+  const detach = () => {
+    if (params.onProgress) shared.progressListeners.delete(params.onProgress);
+    if (params.onScanInfo) shared.scanInfoListeners.delete(params.onScanInfo);
+  };
+
+  if (!params.signal) {
+    return shared.promise.finally(() => {
+      detach();
+      shared.waiters = Math.max(0, shared.waiters - 1);
+    });
+  }
+
+  const callerSignal = params.signal;
+  if (callerSignal.aborted) {
+    detach();
+    shared.waiters = Math.max(0, shared.waiters - 1);
+    return Promise.reject(callerSignal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      detach();
+      shared.waiters = Math.max(0, shared.waiters - 1);
+      // Short grace window lets StrictMode remounts or immediate refreshes
+      // seamlessly adopt the running Tally scan instead of cancelling it.
+      if (shared.waiters === 0 && !shared.controller.signal.aborted) {
+        shared.cancelTimer = setTimeout(() => {
+          shared.cancelTimer = undefined;
+          if (shared.waiters === 0 && !shared.controller.signal.aborted) {
+            if (map.get(key) === shared) map.delete(key);
+            shared.controller.abort();
+          }
+        }, 150);
+      }
+      reject(callerSignal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    callerSignal.addEventListener("abort", onAbort, { once: true });
+    shared.promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        callerSignal.removeEventListener("abort", onAbort);
+        detach();
+        shared.waiters = Math.max(0, shared.waiters - 1);
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        callerSignal.removeEventListener("abort", onAbort);
+        detach();
+        shared.waiters = Math.max(0, shared.waiters - 1);
+        reject(error);
+      },
+    );
+  });
+}
+
 export function loadLiveCashDiscountDashboard<T>(params: LiveReadParams): Promise<T> {
   const key = scanKey(params);
-  const running = scansInFlight.get(key);
-  if (running) return running as Promise<T>;
-  const scan = runLiveCashDiscountDashboard<T>(params)
-    .then((payload) => { lastResults.set(key, { at: Date.now(), payload }); return payload; })
-    .finally(() => scansInFlight.delete(key));
-  scansInFlight.set(key, scan);
-  return scan;
+  return runSharedInFlight<T>(scansInFlight, key, params, (shared) =>
+    runLiveCashDiscountDashboard<T>({
+      ...params,
+      signal: shared.controller.signal,
+      onProgress: (message) => {
+        shared.lastProgress = message;
+        for (const fn of shared.progressListeners) fn(message);
+      },
+      onScanInfo: (info) => {
+        shared.lastScanInfo = info;
+        for (const fn of shared.scanInfoListeners) fn(info);
+      },
+    }).then((payload) => {
+      setLastResult(key, payload);
+      return payload;
+    }),
+  );
 }
 
 export type LiveReadParams = {
@@ -130,15 +294,24 @@ export type LiveOpenBills = { customers: LiveLedger[]; byLedger: Record<string, 
 
 // Cash Discount and follow-ups read the same data; callers on the same company
 // share one running read so Tally is never asked twice at once.
-const readsInFlight = new Map<string, Promise<LiveOpenBills>>();
+const readsInFlight = new Map<string, SharedEntry<unknown>>();
 
 export function readLiveOpenBills(params: LiveReadParams): Promise<LiveOpenBills> {
   const key = `${params.analysePath ?? ""}::${params.connectionId}::${params.companyName}::${params.financialYear ?? ""}`;
-  const running = readsInFlight.get(key);
-  if (running) return running;
-  const read = readLiveOpenBillsNow(params).finally(() => readsInFlight.delete(key));
-  readsInFlight.set(key, read);
-  return read;
+  return runSharedInFlight<LiveOpenBills>(readsInFlight, key, params, (shared) =>
+    readLiveOpenBillsNow({
+      ...params,
+      signal: shared.controller.signal,
+      onProgress: (message) => {
+        shared.lastProgress = message;
+        for (const fn of shared.progressListeners) fn(message);
+      },
+      onScanInfo: (info) => {
+        shared.lastScanInfo = info;
+        for (const fn of shared.scanInfoListeners) fn(info);
+      },
+    }),
+  );
 }
 
 /**
@@ -146,19 +319,37 @@ export function readLiveOpenBills(params: LiveReadParams): Promise<LiveOpenBills
  * is tried first; connectors without it fall back to per-customer batches.
  * Nothing partial is ever returned: a failed read fails the whole refresh.
  */
+// Short-lived cache of company ledger masters (30s) so bulk Debit Note
+// creation does not re-download all company ledgers once per proposal.
+const recentMastersCache = new Map<string, { at: number; ledgers: LiveLedger[] }>();
+const MASTERS_CACHE_TTL_MS = 30_000;
+
 async function readLiveOpenBillsNow(params: LiveReadParams): Promise<LiveOpenBills> {
   const { connectionId, companyName, signal, onProgress, onScanInfo } = params;
   const financialYear = params.financialYear ?? null;
-  const queryPurpose = params.analysePath === "/api/collections/follow-ups/analyse" ? "followup_balances" : undefined;
-  const scope = await loadCustomerScope(connectionId, companyName);
+  const queryPurpose = params.analysePath === "/api/collections/follow-ups/analyse" ? "followup_balances" : "cd_balances";
   const dateFrom = financialYearStart(financialYear);
 
   onProgress?.("Reading customers from Tally...");
-  const masters = await withBusyRetry(signal, () => runCashDiscountLiveRequest<{ ledgers?: LiveLedger[]; groups?: ScopeMaster[] }>({
-    connectionId, companyName, financialYear, signal, onProgress,
-    operation: "ledger_masters",
-    payload: { requestedMasterTypes: ["ledger", "group"] },
-  }));
+  const [scope, masters] = await Promise.all([
+    loadCustomerScope(connectionId, companyName),
+    withBusyRetry(signal, () => runCashDiscountLiveRequest<{ ledgers?: LiveLedger[]; groups?: ScopeMaster[] }>({
+      connectionId, companyName, financialYear, signal, onProgress,
+      operation: "ledger_masters",
+      payload: { requestedMasterTypes: ["ledger", "group"], fieldProfile: "collections" },
+    })),
+  ]);
+  if (masters.ledgers?.length) {
+    const now = Date.now();
+    for (const [k, v] of recentMastersCache.entries()) {
+      if (now - v.at >= MASTERS_CACHE_TTL_MS) recentMastersCache.delete(k);
+    }
+    if (recentMastersCache.size >= 4) {
+      const oldest = recentMastersCache.keys().next().value;
+      if (oldest !== undefined) recentMastersCache.delete(oldest);
+    }
+    recentMastersCache.set(`${connectionId}::${companyName}`, { at: now, ledgers: masters.ledgers });
+  }
   const customers = resolveScopedLedgers({ groups: masters.groups ?? [], ledgers: masters.ledgers ?? [] }, scope) as LiveLedger[];
   if (!customers.length) throw new Error("No customers match the Cash Discount customer scope. Review it in Settings.");
 
@@ -199,6 +390,10 @@ async function readLiveOpenBillsNow(params: LiveReadParams): Promise<LiveOpenBil
     Object.assign(byLedger, read.byLedger ?? {});
   }
 
+  const bucketFor = (name: string) => byLedger[name] ?? byLedger[name.trim()];
+  if (queryPurpose === "cd_balances" && customers.some(c => !bucketFor(c.name)?.settlementCheck)) {
+    throw new Error("Update the Tally connector to check payments and credits before creating debit notes.");
+  }
   return { customers, byLedger };
 }
 
@@ -229,11 +424,14 @@ async function runLiveCashDiscountDashboard<T>(params: LiveReadParams): Promise<
   const balances: Record<string, CustomerBalance> = Object.create(null);
   if (followUps) {
     for (const customer of customers) {
-      const balance = byLedger[customer.name]?.balance;
+      const balance = (byLedger[customer.name] ?? byLedger[customer.name.trim()])?.balance;
       if (!balance) throw new Error("Balance checks require connector 0.1.103 or later. Update the connector and refresh.");
       const unexplained = balance.entries.some(entry => entry.history && entry.history.difference !== 0);
-      balances[customer.name] = !balance.hold && unexplained
+      const resolvedBalance = !balance.hold && unexplained
         ? { ...balance, hold: "Review unexplained invoice adjustments in Tally." } : balance;
+      // Key by canonical trimmed name so whitespace-padded Tally ledgers never create duplicate rows.
+      const canonical = customer.name.trim() || customer.name;
+      balances[canonical] = resolvedBalance;
     }
   }
   onProgress?.("Analysing...");
@@ -252,7 +450,16 @@ async function runLiveCashDiscountDashboard<T>(params: LiveReadParams): Promise<
     });
   if (!response.ok) throw new Error(await readError(response));
   const dashboard = await response.json();
-  return (followUps ? { ...dashboard, balances } : dashboard) as T;
+  if (followUps) return { ...dashboard, balances } as T;
+  const reviews = new Map<string, { customer: string; references: string[]; reason: string; suggestions: AllocationSuggestion[] }>();
+  for (const row of dashboard.settlementReviews ?? []) {
+    const check = byLedger[row.customer]?.settlementCheck;
+    const review = reviews.get(row.customer) ?? { customer: row.customer, references: [] as string[],
+      reason: check?.reason || row.reason, suggestions: check?.suggestions ?? [] };
+    review.references.push(row.reference);
+    reviews.set(row.customer, review);
+  }
+  return { ...dashboard, settlementReviews: Array.from(reviews.values()) } as T;
 }
 
 /**
@@ -268,17 +475,21 @@ export async function queueLiveDebitNote(params: {
 }) {
   const { connectionId, companyName, proposal } = params;
   const financialYear = params.financialYear ?? null;
-  const masters = await withBusyRetry(undefined, () => runCashDiscountLiveRequest<{ ledgers?: LiveLedger[] }>({
-    connectionId, companyName, financialYear,
-    operation: "ledger_masters",
-    payload: { requestedMasterTypes: ["ledger"] },
-  }));
-  const ledger = (masters.ledgers ?? []).find((entry) => entry.name === proposal.partyLedgerName);
-  const read = await withBusyRetry(undefined, () => runCashDiscountLiveRequest<{ byLedger?: Record<string, LedgerBucket> }>({
-    connectionId, companyName, financialYear,
-    operation: "fetch_customer_open_bills",
-    payload: { companyName, financialYear, ledgerNames: [proposal.partyLedgerName] },
-  }));
+  const cacheKey = `${connectionId}::${companyName}`;
+  const cached = recentMastersCache.get(cacheKey);
+  let ledgersList: LiveLedger[];
+  if (cached && Date.now() - cached.at < MASTERS_CACHE_TTL_MS) {
+    ledgersList = cached.ledgers;
+  } else {
+    const masters = await withBusyRetry(undefined, () => runCashDiscountLiveRequest<{ ledgers?: LiveLedger[] }>({
+      connectionId, companyName, financialYear,
+      operation: "ledger_masters",
+      payload: { requestedMasterTypes: ["ledger"] },
+    }));
+    ledgersList = masters.ledgers ?? [];
+    if (ledgersList.length) recentMastersCache.set(cacheKey, { at: Date.now(), ledgers: ledgersList });
+  }
+  const ledger = ledgersList.find((entry) => entry.name === proposal.partyLedgerName);
   const response = await apiFetch("/api/collections/live/prepare-debit-note", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -289,7 +500,6 @@ export async function queueLiveDebitNote(params: {
       proposal: { partyLedgerName: proposal.partyLedgerName, linkedInvoiceNumber: proposal.linkedInvoiceNumber, financialYear },
       scan: {
         financialYear,
-        openBillsResult: { result: { byLedger: read.byLedger ?? {} } },
         ledgers: ledger ? [{ name: ledger.name, parent: ledger.parent ?? null, gstin: ledger.gstin ?? null, raw: (ledger as { raw?: unknown }).raw ?? {} }] : [],
         scanSummary: { complete: true, customerCount: 1 },
       },

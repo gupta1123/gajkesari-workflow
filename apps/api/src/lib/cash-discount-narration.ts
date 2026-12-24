@@ -164,7 +164,7 @@ function initialCashDiscountEligibility(input: {
   invoiceDate: string | null | undefined;
   grossInvoiceAmount: number;
 }): CurrentCashDiscountEligibility | null {
-  const invoiceDate = String(input.invoiceDate ?? "").slice(0, 10);
+  const invoiceDate = validPaymentDate(input.invoiceDate);
   if (!invoiceDate || !Number.isFinite(input.grossInvoiceAmount) || input.grossInvoiceAmount <= 0) return null;
   const terms = normalizeTerms(input.terms);
   if (terms.length === 0) return null;
@@ -250,17 +250,27 @@ export function analyseCashDiscountNarration(input: {
 }): CashDiscountNarrationAnalysis {
   const sourceNarration = String(input.narration ?? '').trim();
   const parsed = classifyPaymentNarration(sourceNarration);
-  const terms = parseCashDiscountTerms(sourceNarration);
-  const requirement = parsed.category ? paymentRequirement(parsed.category, input.invoiceDate) : null;
+  const category = parsed.category;
+  const terms: CashDiscountTerm[] = category
+    ? [{ ratePercent: category === 'advance_rtgs' ? 1.5 : 1, eligibilityDays: category === 'advance_rtgs' ? -1 : 0, periodSource: 'explicit', paymentCategory: category }]
+    : [];
+  const matchedCashDiscountContext = category === 'advance_rtgs'
+    ? 'ADVANCE RTGS'
+    : category === 'same_day_rtgs'
+      ? 'SAME DAY RTGS'
+      : parsed.ambiguous
+        ? 'Conflicting RTGS terms'
+        : null;
+  const requirement = category ? paymentRequirement(category, input.invoiceDate) : null;
   const receiptDate = validPaymentDate(input.receiptDate);
   const matchedReceiptAmount = input.matchedReceiptAmount != null && Number.isFinite(Number(input.matchedReceiptAmount))
     ? asMoney(Number(input.matchedReceiptAmount)) : null;
   const reversalPlan = requirement ? createUnpaidReversalPlan({ terms, invoiceDate: input.invoiceDate, invoiceNetAmount: input.originalAmount, today: input.today }) : null;
   const expectedDiscounts = terms.map(term => ({ ratePercent: term.ratePercent, amount: asMoney((reversalPlan?.grossInvoiceAmount ?? input.originalAmount) * term.ratePercent / 100) }));
   const base = {
-    paymentCategory: parsed.category,
+    paymentCategory: category,
     sourceNarration,
-    matchedCashDiscountContext: parseCashDiscountNarration(sourceNarration).matchedCashDiscountContext,
+    matchedCashDiscountContext,
     terms,
     termsLabel: terms.length ? formatCashDiscountTerms(terms) : null,
     finalEligibilityDays: requirement?.eligibilityDays ?? null,
@@ -285,7 +295,16 @@ export function analyseCashDiscountNarration(input: {
     if (!receiptDate) return result('receipt_date_not_found', 'No linked receipt date proves payment against this invoice.');
     if (matchedReceiptAmount === null || !moneyClose(matchedReceiptAmount, input.originalAmount)) return result('receipt_amount_unverified', 'Linked receipts do not prove full payment of this invoice.');
     if (receiptDate <= requirement.deadline) return {...result('discount_taken_within_window', 'Full payment met the agreed RTGS requirement.'), reversalPlan: reversalPlan ? {...reversalPlan,activeDiscount:reversalPlan.initialDiscount,currentPayableAmount:input.originalAmount,totalReversalRequired:0} : null};
-    return result('late_payment_discount_expired', 'Full payment arrived after the RTGS deadline. Recover the category CD separately from the settled invoice.');
+    const lateReversalPlan = createUnpaidReversalPlan({
+      terms,
+      invoiceDate: input.invoiceDate,
+      invoiceNetAmount: input.originalAmount,
+      today: receiptDate,
+    });
+    return {
+      ...result('late_payment_discount_expired', 'Full payment arrived after the RTGS deadline. Recover the category CD separately from the settled invoice.'),
+      reversalPlan: lateReversalPlan ?? reversalPlan,
+    };
   }
   if (input.today <= requirement.deadline) return result('within_eligibility_window', `Payment is required by ${requirement.deadline} (IST).`);
   return result('unpaid_discount_tier_expired', `The ${requirement.category === 'advance_rtgs' ? 'advance' : 'same-day'} payment requirement was missed. Recover the full ${requirement.ratePercent}% category discount and follow up for the remaining Tally balance.`);

@@ -1,4 +1,5 @@
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
+import { businessDateText } from "@/lib/business-date";
 import { requireRequestUser } from "@/lib/api/request-auth";
 import { toNullableText, toNumber, toText } from "@/lib/collections";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
@@ -81,7 +82,7 @@ export async function POST(request: Request) {
       partyGstin: toNullableText(proposal.partyGstin, 32),
       linkedInvoiceNumber,
       linkedInvoiceDate: toNullableText(proposal.linkedInvoiceDate, 20),
-      voucherDate: toNullableText(proposal.debitNoteDate, 20) ?? new Date().toISOString().slice(0, 10),
+      voucherDate: toNullableText(proposal.debitNoteDate, 20) ?? businessDateText(),
       amount: recoverableAmount,
       // The original open bill stays open. This is an additional charge for
       // the missed discount, posted against the Sales ledger of that invoice.

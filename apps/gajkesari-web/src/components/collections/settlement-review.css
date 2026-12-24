@@ -1,0 +1,19 @@
+.settlement-review {
+  margin: 0 0 16px;
+  background: #fffbf3;
+  border: 1px solid #ebdcc2;
+  border-radius: 12px;
+  color: #382f26;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.settlement-review summary { cursor: pointer; padding: 13px 16px; color: #80440e; font-weight: 600; }
+.settlement-review > div { max-height: 50vh; overflow: auto; }
+.settlement-review article { padding: 14px 16px; border-top: 1px solid #ebdcc2; }
+.settlement-review article > p, .credit-suggestions p { margin: 4px 0 0; color: #62584e; font-size: 13px; line-height: 1.5; }
+.credit-suggestions { margin-top: 12px; padding: 12px; border-radius: 9px; background: #fff; color: #302b26; font-size: 13px; }
+.credit-suggestions ul { list-style: none; margin: 8px 0; padding: 0; }
+.credit-suggestions li { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; padding: 8px 0; border-top: 1px solid #e9e4dd; }
+.credit-suggestions li span { overflow-wrap: anywhere; }
+.credit-suggestions li small { display: block; color: #655e56; font-size: 12px; }
+.credit-suggestions li b { font-variant-numeric: tabular-nums; color: #14654d; }

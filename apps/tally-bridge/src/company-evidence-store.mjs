@@ -38,8 +38,10 @@ export function loadSqliteDriver() {
   return null;
 }
 
-export function evidenceDbPath(dir, companyName) {
-  const id = createHash("sha1").update(String(companyName ?? "").trim().toLowerCase()).digest("hex").slice(0, 16);
+export function evidenceDbPath(dir, companyName, companyGuid = "") {
+  const guidPart = String(companyGuid ?? "").trim().toLowerCase();
+  const baseKey = String(companyName ?? "").trim().toLowerCase();
+  const id = createHash("sha1").update(guidPart ? `${baseKey}|${guidPart}` : baseKey).digest("hex").slice(0, 16);
   return path.join(dir, "evidence-cache", `${id}.db`);
 }
 
@@ -110,8 +112,8 @@ function openDatabase(Database, file) {
   }
 }
 
-function openSqliteStore({ dir, companyName }, Database) {
-  const file = evidenceDbPath(dir, companyName);
+function openSqliteStore({ dir, companyName, companyGuid }, Database) {
+  const file = evidenceDbPath(dir, companyName, companyGuid);
   const db = openDatabase(Database, file);
   let meta = readMeta(db);
 
@@ -154,7 +156,7 @@ function openSqliteStore({ dir, companyName }, Database) {
       db.transaction(() => { for (const e of entries) upsert.run(e.key, e.alterId ?? 0, e.date ?? "", e.xml); })();
     },
     dropMissing(keys, { from, to }) {
-      const inRange = db.prepare("select key from vouchers where date >= ? and date <= ?").all(from, to);
+      const inRange = db.prepare("select key from vouchers where date = '' or date is null or (date >= ? and date <= ?)").all(from, to);
       const gone = inRange.filter((row) => !keys.has(row.key));
       const remove = db.prepare("delete from vouchers where key = ?");
       db.transaction(() => { for (const row of gone) remove.run(row.key); })();
@@ -181,16 +183,20 @@ const openStores = new Map();
  * the driver loads and the database opens; otherwise the JSON file is used.
  * Set GAJKESARI_EVIDENCE_BACKEND=json to force the older storage.
  */
-export function getEvidenceStore({ dir, companyName, backend = process.env.GAJKESARI_EVIDENCE_BACKEND || "auto" }) {
+export function getEvidenceStore({ dir, companyName, companyGuid, backend = process.env.GAJKESARI_EVIDENCE_BACKEND || "auto" }) {
   const wantsSqlite = backend !== "json";
-  const mapKey = `${wantsSqlite ? "sqlite" : "json"}:${evidenceCachePath(dir, companyName)}`;
+  const guidKey = String(companyGuid ?? "").trim().toLowerCase();
+  const mapKey = `${wantsSqlite ? "sqlite" : "json"}:${evidenceCachePath(dir, companyName)}:${guidKey}`;
   const existing = openStores.get(mapKey);
   if (existing) return existing;
   let store = null;
   if (wantsSqlite) {
     const Database = loadSqliteDriver();
     if (Database) {
-      try { store = openSqliteStore({ dir, companyName }, Database); } catch { store = null; }
+      try { store = openSqliteStore({ dir, companyName, companyGuid }, Database); } catch (err) {
+        console.warn("[evidence-store] SQLite open failed, falling back to JSON:", err instanceof Error ? err.message : String(err));
+        store = null;
+      }
     }
   }
   store ??= openJsonStore({ dir, companyName });

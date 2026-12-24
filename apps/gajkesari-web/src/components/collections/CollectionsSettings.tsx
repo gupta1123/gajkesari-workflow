@@ -1,8 +1,9 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useEffect, useMemo, useState } from "react";
 import { apiFetch } from "@/lib/api-client";
 import { runCashDiscountLiveRequest } from "@/lib/cash-discount-live";
+import { clearLiveDashboardCache } from "@/lib/cash-discount-live-dashboard";
 import { resolveScopedLedgers, type ScopeMaster } from "@/lib/cash-discount-scope-ledgers";
 import { resolveTallyConnectionId } from "@/lib/resolve-tally-connection";
 import { PaymentReminderSettings } from "./PaymentReminderSettings";
@@ -26,8 +27,13 @@ const DEFAULT_SCOPE: Scope = {
 };
 
 const key = (value: string | null | undefined) => String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
-const sameSet = (a: string[], b: string[]) => a.length === b.length && a.every((name) => b.some((other) => key(other) === key(name)));
+const sameSet = (a: string[], b: string[]) => {
+  if (a.length !== b.length) return false;
+  const setB = new Set(b.map(key));
+  return a.every((name) => setB.has(key(name)));
+};
 const LEDGER_CAP = 100;
+const LEDGER_PAGE_STEP = 200;
 
 function push<T>(map: Map<string, T[]>, k: string, value: T) {
   const list = map.get(k);
@@ -44,38 +50,45 @@ function CustomerScope({ company }: { company: Company }) {
   const [search, setSearch] = useState("");
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [showLedgers, setShowLedgers] = useState<Set<string>>(new Set());
-  const [more, setMore] = useState<Set<string>>(new Set());
+  const [shownCaps, setShownCaps] = useState<Record<string, number>>({});
   const [notice, setNotice] = useState<{ tone: "ok" | "warn" | "err"; text: string } | null>(null);
 
   const query = useMemo(() => new URLSearchParams({ connectionId: company.connectionId, companyName: company.companyName }).toString(), [company]);
 
   useEffect(() => {
-    let live = true;
+    const controller = new AbortController();
     (async () => {
       setLoading(true);
       setNotice(null);
-      try {
-        const response = await apiFetch(`/api/settings/cash-discount-customer-scope?${query}`, { cache: "no-store" });
-        // 409: the scope table is not installed yet, so the default applies.
-        if (!response.ok && response.status !== 409) throw new Error("Could not load the saved customer choices.");
-        const loaded: Scope = response.status === 409 ? DEFAULT_SCOPE : { ...DEFAULT_SCOPE, ...((await response.json()).settings ?? {}) };
-        if (live) { setSaved(loaded); setScope(loaded); }
-      } catch (error) {
-        if (live) setNotice({ tone: "err", text: error instanceof Error ? error.message : "Could not load the saved customer choices." });
-      }
-      try {
-        const masters = await runCashDiscountLiveRequest<{ ledgers?: ScopeMaster[]; groups?: ScopeMaster[] }>({
-          connectionId: company.connectionId, companyName: company.companyName, financialYear: company.financialYear,
-          operation: "ledger_masters", payload: { requestedMasterTypes: ["ledger", "group"] },
+      const scopeTask = apiFetch(`/api/settings/cash-discount-customer-scope?${query}`, { cache: "no-store", signal: controller.signal })
+        .then(async (response) => {
+          // 409: the scope table is not installed yet, so the default applies.
+          if (!response.ok && response.status !== 409) throw new Error("Could not load the saved customer choices.");
+          const loaded: Scope = response.status === 409 ? DEFAULT_SCOPE : { ...DEFAULT_SCOPE, ...((await response.json()).settings ?? {}) };
+          if (!controller.signal.aborted) { setSaved(loaded); setScope(loaded); }
+        })
+        .catch((error) => {
+          if (!controller.signal.aborted) {
+            setNotice({ tone: "err", text: error instanceof Error ? error.message : "Could not load the saved customer choices." });
+          }
         });
-        if (live) { setGroups(masters.groups ?? []); setLedgers(masters.ledgers ?? []); }
-      } catch (error) {
-        if (live) setNotice({ tone: "warn", text: `Tally's groups could not be read (${error instanceof Error ? error.message : "unknown error"}). Your saved choices still apply.` });
-      } finally {
-        if (live) setLoading(false);
-      }
+      const mastersTask = runCashDiscountLiveRequest<{ ledgers?: ScopeMaster[]; groups?: ScopeMaster[] }>({
+        connectionId: company.connectionId, companyName: company.companyName, financialYear: company.financialYear,
+        signal: controller.signal,
+        operation: "ledger_masters", payload: { requestedMasterTypes: ["ledger", "group"], fieldProfile: "collections" },
+      })
+        .then((masters) => {
+          if (!controller.signal.aborted) { setGroups(masters.groups ?? []); setLedgers(masters.ledgers ?? []); }
+        })
+        .catch((error) => {
+          if (!controller.signal.aborted) {
+            setNotice({ tone: "warn", text: `Tally's groups could not be read (${error instanceof Error ? error.message : "unknown error"}). Your saved choices still apply.` });
+          }
+        });
+      await Promise.all([scopeTask, mastersTask]);
+      if (!controller.signal.aborted) setLoading(false);
     })();
-    return () => { live = false; };
+    return () => { controller.abort(); };
   }, [query, company]);
 
   // The group tree: parents, children, the ledgers directly inside each group, and ledger totals.
@@ -135,7 +148,8 @@ function CustomerScope({ company }: { company: Company }) {
     [groups, ledgers, scope]
   );
 
-  const needle = search.trim().toLowerCase();
+  const deferredSearch = useDeferredValue(search);
+  const needle = deferredSearch.trim().toLowerCase();
   // With a search: which groups to show, and the ledgers / groups that match it.
   const found = useMemo(() => {
     if (!needle) return null;
@@ -198,8 +212,18 @@ function CustomerScope({ company }: { company: Company }) {
     const picked = cur.selectedGroupNames.some((n) => key(n) === k);
     const left = cur.excludedGroupNames.some((n) => key(n) === k);
     if (outSet.has(k) ? !left : inSet.has(k)) {
-      // Checked now: untick it.
-      return picked ? { ...cur, selectedGroupNames: without(cur.selectedGroupNames) } : { ...cur, excludedGroupNames: [...cur.excludedGroupNames, name] };
+      // Checked now: untick it. If an ancestor is also included, removing only
+      // from selectedGroupNames leaves it inherited, so explicitly exclude it.
+      const remainingSelected = without(cur.selectedGroupNames);
+      const stillInherited = cur.includeNestedGroups && descend(remainingSelected, true).has(k);
+      if (picked && !stillInherited) {
+        return { ...cur, selectedGroupNames: remainingSelected };
+      }
+      return {
+        ...cur,
+        selectedGroupNames: remainingSelected,
+        excludedGroupNames: [...without(cur.excludedGroupNames), name],
+      };
     }
     return { ...cur, excludedGroupNames: without(cur.excludedGroupNames), selectedGroupNames: inSet.has(k) ? cur.selectedGroupNames : [...cur.selectedGroupNames, name] };
   });
@@ -229,6 +253,7 @@ function CustomerScope({ company }: { company: Company }) {
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(payload.error || "Could not save.");
       setSaved(scope);
+      clearLiveDashboardCache(company.connectionId, company.companyName);
       setNotice({ tone: "ok", text: "Saved. Cash Discounts and Payment Follow-ups use this on their next scan." });
     } catch (error) {
       setNotice({ tone: "err", text: error instanceof Error ? error.message : "Could not save." });
@@ -251,7 +276,7 @@ function CustomerScope({ company }: { company: Company }) {
     const leaf = kids.length === 0;
     const via = state === "out" && !explicitOut ? ", left out with its parent" : "";
     const shownLedgers = found ? direct.filter((l) => l.name.toLowerCase().includes(needle)) : direct;
-    const limit = more.has(k) ? shownLedgers.length : LEDGER_CAP;
+    const limit = shownCaps[k] ?? LEDGER_CAP;
     const indent = 4 + depth * 24;
     const ownKey = `${k}::own`;
     const ownOpen = found ? found.below.has(k) : open.has(ownKey);
@@ -273,7 +298,9 @@ function CustomerScope({ company }: { company: Company }) {
         {shownLedgers.length > limit && (
           <li className="trow ledger" style={{ paddingLeft: pad }}>
             <span className="chev" />
-            <button className="lnk" onClick={() => setMore(new Set(more).add(k))}>Show all {shownLedgers.length.toLocaleString("en-IN")}</button>
+            <button className="lnk" onClick={() => setShownCaps((cur) => ({ ...cur, [k]: (cur[k] ?? LEDGER_CAP) + LEDGER_PAGE_STEP }))}>
+              Show {Math.min(LEDGER_PAGE_STEP, shownLedgers.length - limit).toLocaleString("en-IN")} more ({(shownLedgers.length - limit).toLocaleString("en-IN")} remaining)
+            </button>
           </li>
         )}
       </>

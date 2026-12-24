@@ -16,22 +16,35 @@ export async function POST(request: Request) {
   }
 
   const body = await request.json().catch(() => null);
-  const events = parseDeliveryEvents(body);
+  const events = parseDeliveryEvents(body).slice(0, 200);
   if (!events.length) return NextResponse.json({ ok: true, applied: 0 });
 
   const db = createSupabaseAdminClient();
   let applied = 0;
   try {
+    const refs = [...new Set(events.map((e) => e.requestId).filter((r) => Boolean(r) && r !== "accepted"))];
+    if (!refs.length) return NextResponse.json({ ok: true, applied: 0 });
+    const { data: attempts, error: fetchError } = await db
+      .from("invoice_followup_attempts")
+      .select("id,provider_reference,delivery_status")
+      .in("provider_reference", refs);
+    if (fetchError) throw fetchError;
+
+    const attemptByRef = new Map<string, { id: string; delivery_status: DeliveryStatus | null }>();
+    for (const row of attempts ?? []) {
+      if (row.provider_reference) {
+        attemptByRef.set(String(row.provider_reference), {
+          id: String(row.id),
+          delivery_status: (row.delivery_status as DeliveryStatus | null) ?? null,
+        });
+      }
+    }
+
     for (const event of events) {
-      const { data: attempt, error } = await db
-        .from("invoice_followup_attempts")
-        .select("id,delivery_status")
-        .eq("provider_reference", event.requestId)
-        .maybeSingle();
-      if (error) throw error;
+      const attempt = attemptByRef.get(event.requestId);
       if (!attempt) continue;
 
-      const current = (attempt.delivery_status as DeliveryStatus | null) ?? null;
+      const current = attempt.delivery_status;
       if (!shouldApplyDelivery(current, event.status)) continue;
 
       let update = db
@@ -46,6 +59,7 @@ export async function POST(request: Request) {
       update = current ? update.eq("delivery_status", current) : update.is("delivery_status", null);
       const { error: updateError } = await update;
       if (updateError) throw updateError;
+      attempt.delivery_status = event.status;
       applied += 1;
     }
   } catch (error) {

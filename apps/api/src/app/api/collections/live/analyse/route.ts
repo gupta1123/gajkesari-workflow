@@ -1,10 +1,13 @@
-import { gunzipSync } from "node:zlib";
+import { gunzip } from "node:zlib";
+import { promisify } from "node:util";
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
 import { requireRequestUser } from "@/lib/api/request-auth";
 import { buildLiveCashDiscountDashboard } from "@/lib/cash-discount-live-dashboard";
 import { loadLiveAnalysisContext } from "@/lib/cash-discount-live-context";
 import { toText } from "@/lib/collections";
 import { followupsEnabledFor } from "@/lib/followups/access";
+
+const gunzipAsync = promisify(gunzip);
 
 // A large company's scan is about 6.5 MB of JSON, which gzips to about 0.5 MB.
 // The browser sends it compressed (marked by this content type); plain JSON from
@@ -16,7 +19,8 @@ async function readJsonBody(request: Request): Promise<Record<string, unknown>> 
   try {
     if (request.headers.get("content-type")?.toLowerCase().startsWith(GZIP_JSON)) {
       const packed = Buffer.from(await request.arrayBuffer());
-      return JSON.parse(gunzipSync(packed, { maxOutputLength: MAX_UNPACKED_BYTES }).toString("utf8"));
+      const unpacked = await gunzipAsync(packed, { maxOutputLength: MAX_UNPACKED_BYTES });
+      return JSON.parse(unpacked.toString("utf8"));
     }
     return await request.json();
   } catch {

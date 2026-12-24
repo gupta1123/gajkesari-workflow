@@ -27,13 +27,20 @@ export function OPTIONS(request: Request) {
   return optionsWithCors(request);
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function POST(
   request: Request,
   context: { params: Promise<{ id: string }> }
 ) {
   const { id } = await context.params;
+  if (!UUID_PATTERN.test(id)) {
+    return jsonWithCors(request, { error: "Invalid debit note proposal ID." }, { status: 400 });
+  }
   const supabase = createSupabaseAdminClient();
   let ownerUserId = "";
+  let proposalLoaded = false;
+  let whatsappSent = false;
 
   try {
     const user = await requireRequestUser(request);
@@ -62,6 +69,7 @@ export async function POST(
     }
 
     const proposal = proposalData as unknown as DebitNoteProposalRow;
+    proposalLoaded = true;
     if (proposal.status !== "created_in_tally") {
       return jsonWithCors(request, { error: "Create the debit note in Tally before sending WhatsApp." }, { status: 409 });
     }
@@ -119,7 +127,8 @@ export async function POST(
       proposal.tally_pdf_reference,
       60 * 60
     );
-    const documentUrl = toNullableText(body.documentUrl, 2000) ?? storedPdfUrl ?? config.fallbackDocumentUrl;
+    // Lock WhatsApp attachment strictly to the verified Tally PDF stored in Supabase.
+    const documentUrl = storedPdfUrl;
     if (!documentUrl) {
       return jsonWithCors(
         request,
@@ -137,6 +146,7 @@ export async function POST(
       documentUrl,
       documentName,
     });
+    whatsappSent = true;
 
     const now = new Date().toISOString();
     let phoneSaveCommandId: string | null = null;
@@ -219,8 +229,8 @@ export async function POST(
     const message = error instanceof Error ? error.message : "Internal server error";
     console.error("Error in POST /api/collections/debit-note-proposals/[id]/whatsapp:", error);
 
-    if (id) {
-      let query = supabase
+    if (id && ownerUserId && proposalLoaded && !whatsappSent) {
+      await supabase
         .from("debit_note_proposals")
         .update({
           communication_status: "failed",
@@ -228,12 +238,8 @@ export async function POST(
           last_error: message,
           updated_at: new Date().toISOString(),
         })
-        .eq("id", id);
-
-      if (ownerUserId) {
-        query = query.eq("owner_user_id", ownerUserId);
-      }
-      await query;
+        .eq("id", id)
+        .eq("owner_user_id", ownerUserId);
     }
 
     return jsonWithCors(request, { error: message }, { status: 500 });

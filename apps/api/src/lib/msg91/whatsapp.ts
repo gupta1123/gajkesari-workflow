@@ -70,6 +70,7 @@ export async function fetchMsg91WhatsappTemplates() {
       "content-type": "application/json",
     },
     cache: "no-store",
+    signal: AbortSignal.timeout(12_000),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -198,6 +199,7 @@ export async function sendDebitNoteWhatsapp(input: Msg91DebitNoteSendInput) {
       authkey: config.authkey,
       "content-type": "application/json",
     },
+    signal: AbortSignal.timeout(12_000),
     body: JSON.stringify(body),
   });
   const payload = await response.json().catch(() => ({}));

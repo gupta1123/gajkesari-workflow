@@ -19,7 +19,7 @@ export function classifyPaymentNarration(value: string | null | undefined) {
     .trim();
   // A recovery voucher quotes its source narration; that quote must never turn
   // the recovery itself into another discounted invoice.
-  if (text.startsWith("CASH DISCOUNT RECOVERY AGAINST INVOICE")) return { category: null, ambiguous: false } as const;
+  if (text.includes("CASH DISCOUNT RECOVERY AGAINST INVOICE")) return { category: null, ambiguous: false } as const;
   const advance = /\bADVANCE RTGS\b/.test(text);
   const sameDay = /\bSAME DAY RTGS\b/.test(text);
   if (advance && sameDay) return { category: null, ambiguous: true } as const;
@@ -27,6 +27,10 @@ export function classifyPaymentNarration(value: string | null | undefined) {
     category: advance ? "advance_rtgs" : sameDay ? "same_day_rtgs" : null,
     ambiguous: false,
   } as { category: PaymentCategory | null; ambiguous: boolean };
+}
+
+export function isNonSalesVoucher(type: string | null | undefined) {
+  return /\b(?:debit\s*note|credit\s*note|receipt|payment|journal|purchase|contra)\b/i.test(String(type ?? ""));
 }
 
 export function validPaymentDate(value: string | null | undefined) {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { reconcileFollowupBalances } from "./bridge.mjs";
+import { checkDiscountBeforeImport, reconcileFollowupBalances } from "./bridge.mjs";
 
 const bill = (ref, amount, type, advance = false) =>
   `<BILL NAME="${ref}"><PARENT>A</PARENT><CLOSINGBALANCE>${amount}</CLOSINGBALANCE>
@@ -95,4 +95,100 @@ test("Tally credit period uses its own date and never assumes a 30 day follow-up
   assert.equal(due(""), "2026-10-23");
   assert.equal(due("15 Days"), "2026-11-07");
   assert.equal(due("unknown"), null);
+});
+
+const dated = (xml, day) => xml.replace("20261023", day);
+const sale = (ref, amount, offsets = []) => voucher("Sales", ref, -amount, [
+  ["New Ref", ref, -amount + offsets.reduce((sum, [, value]) => sum + value, 0)],
+  ...offsets.map(([key, value]) => ["Agst Ref", key, -value]),
+]).replace("</VOUCHER>", `<NARRATION>ADVANCE RTGS</NARRATION>
+  <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>${amount}</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>`);
+const cd = (closing, bills, vouchers, opening = "") => reconcileFollowupBalances(["A"], bills,
+  `<LEDGER NAME="A"><CLOSINGBALANCE>${closing}</CLOSINGBALANCE>${opening}</LEDGER>`, vouchers,
+  { cd: true, start: "2026-04-01" }).A;
+
+test("FIFO suggestions are capped, read-only and hold both workflows until allocated", () => {
+  const sales = [sale("later", 90), dated(sale("early", 40), "20261020")];
+  const bills = bill("later", -90, "Sales") + bill("early", -40, "Sales");
+  const vouchers = [...sales, receipt(55.25)];
+  const follow = read(-74.75, bills, vouchers);
+  const discount = cd(-74.75, bills, vouchers);
+  assert.deepEqual(follow.balance.suggestions, [
+    { reference: "early", date: "2026-10-20", amount: 40 },
+    { reference: "later", date: "2026-10-23", amount: 15.25 },
+  ]);
+  assert.deepEqual(discount.settlementCheck.suggestions, follow.balance.suggestions);
+  assert.match(follow.balance.hold, /credits/);
+  assert.deepEqual(discount.openBills.map(b => b.pendingAmount), [90, 40]);
+  assert.ok(discount.openBills.every(b => b.invoiceEvidenceAmbiguous && !b.matchedReceiptAmount));
+  assert.deepEqual(read(-70, bills, vouchers).balance.suggestions, []);
+  const posted = cd(-74.75, bill("later", -74.75, "Sales"), [...sales,
+    voucher("Receipt", 2, 55.25, [["Agst Ref", "early", 40], ["Agst Ref", "later", 15.25]])]);
+  assert.equal(posted.settlementCheck.reason, null);
+  assert.equal(posted.openBills[0].invoiceEvidenceAmbiguous, false);
+  assert.equal(posted.openBills[0].matchedReceiptAmount, 15.25);
+  assert.equal(posted.settledBills[0].matchedReceiptAmount, 40);
+});
+
+test("opening allocations are excluded from free credit and empty Tally placeholders ignored", () => {
+  const opening = `<OPENINGBALANCE>30</OPENINGBALANCE><BILLALLOCATIONS.LIST> </BILLALLOCATIONS.LIST>
+    <BILLALLOCATIONS.LIST><NAME>X</NAME><OPENINGBALANCE>20</OPENINGBALANCE></BILLALLOCATIONS.LIST>`;
+  const result = cd(-70, bill("I", -100, "Sales") + bill("X", 20, "Receipt", true), [sale("I", 100)], opening);
+  assert.equal(result.settlementCheck.verified, true);
+  assert.equal(result.settlementCheck.credits, 30);
+  assert.equal(result.settlementCheck.suggestions[0].amount, 10);
+  const unknown = cd(-100, bill("I", -100, "Sales"), [sale("I", 100)], opening.replace("<NAME>X</NAME>", ""));
+  assert.equal(unknown.settlementCheck.verified, false);
+});
+
+test("advance draws consume dated funding FIFO once, preserving receipt dates and gross invoices", () => {
+  const initial = dated(voucher("Receipt", 1, 60, [["Advance", "X", 60]]), "20261010");
+  const topUp = dated(voucher("Receipt", 2, 40, [["Agst Ref", "X", 40]]), "20261018");
+  const first = dated(sale("A1", 100, [["X", 50]]), "20261021");
+  const second = sale("A2", 100, [["X", 50]]);
+  const bills = bill("A1", -50, "Sales") + bill("A2", -50, "Sales");
+  const result = cd(-100, bills, [second, first, topUp, initial]);
+  assert.deepEqual(result.openBills.map(b => [b.originalAmount,b.matchedReceiptAmount,b.receiptDate,b.invoiceEvidenceAmbiguous]),
+    [[100,50,"2026-10-10",false],[100,50,"2026-10-18",false]]);
+  assert.deepEqual(result.openBills[1].receipts.map(p => p.amount), [10,40]);
+  const short = cd(-100, bills, [second, initial, first]);
+  assert.equal(short.openBills[1].invoiceEvidenceAmbiguous, true);
+  assert.match(read(-100, bills, [second, initial, first]).balance.hold, /advance/);
+  const collision = topUp.replace("Agst Ref", "Advance");
+  assert.ok(cd(-100, bills, [initial, collision, first, second]).openBills.every(b => b.invoiceEvidenceAmbiguous));
+});
+
+test("direct credit notes are distinct from cash and narrated bill ranges require evidence", () => {
+  const invoices = [sale("INV/001",100),sale("INV/002",100)];
+  const note = voucher("Credit Note", 2, 10, [["Agst Ref","INV/001",10]])
+    .replace("</VOUCHER>", "<NARRATION>B.No. 001-002</NARRATION></VOUCHER>");
+  const bills = bill("INV/001",-90,"Sales") + bill("INV/002",-100,"Sales");
+  const result = cd(-190,bills,[...invoices,note]);
+  assert.match(result.settlementCheck.reason,/credit note/i);
+  assert.ok(result.openBills.every(b => b.invoiceEvidenceAmbiguous && !b.matchedReceiptAmount));
+  assert.ok(read(-190,bills,[note,...invoices]).balance.hold);
+});
+
+test("a credit received after approval invalidates the pending write before import", async () => {
+  const company = { companyName: "Test", guid: "test-guid", financialYear: "2026-27" };
+  const snapshot = { companyGuid: company.guid, financialYear: company.financialYear,
+    asOfDate: new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }), altMstId: 3, altVchId: 17 };
+  let current = 17;
+  const exportCollection = async () => `<COMPANY NAME="Test"><GUID>test-guid</GUID>
+    <ALTMSTID>3</ALTMSTID><ALTVCHID>${current}</ALTVCHID></COMPANY>`;
+  const check = () => checkDiscountBeforeImport("", company,
+    {companyName:"Test", settlementSnapshot:snapshot}, {exportCollection});
+  await check();
+  current++;
+  await assert.rejects(check, /changed after approval/);
+  current--;
+  snapshot.asOfDate = "2000-01-01";
+  await assert.rejects(check, /changed after approval/);
+});
+
+test("older approvals recheck unallocated credits before posting", async () => {
+  const company = { companyName: "Test", guid: "test-guid", financialYear: "2026-27" };
+  const payload = { companyName: "Test", partyLedgerName: "A", linkedInvoiceNumber: "I", linkedInvoiceDate: "2026-10-23" };
+  const readBalances = async () => ({ byLedger: { A: cd(-75, bill("I",-100,"Sales"),[sale("I",100),receipt(25)]) } });
+  await assert.rejects(checkDiscountBeforeImport("",company,payload,{readBalances}),/unapplied credits/);
 });

@@ -5,6 +5,8 @@
 // "components":{"body_1":"customer","body_2":"outstanding","body_3":"invoice",
 // "body_4":"invoice_date","body_5":"company"}}].
 
+import { validPaymentDate } from "./payment-terms.ts";
+
 export class WhatsappRejectedError extends Error {}
 
 type Message = {
@@ -64,12 +66,25 @@ export function reminderMessages(): Message[] {
   return [...byKey.values()];
 }
 
-const inr = (value: number) => new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(value);
-const shortDate = (value: string | null | undefined, year = true) =>
-  value
-    ? new Intl.DateTimeFormat("en-IN", year ? { day: "2-digit", month: "short", year: "numeric" } : { day: "numeric", month: "short" })
-        .format(new Date(`${value}T00:00:00`))
-    : "";
+const INR_EXACT = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const INR_WHOLE = new Intl.NumberFormat("en-IN", { maximumFractionDigits: 0 });
+const DATE_LONG_UTC = new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric", timeZone: "UTC" });
+const DATE_SHORT_UTC = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short", timeZone: "UTC" });
+
+const inr = (value: number) => INR_EXACT.format(value);
+const inrCompact = (value: number) =>
+  Math.abs(value - Math.round(value)) < 0.005 ? INR_WHOLE.format(Math.round(value)) : INR_EXACT.format(value);
+const shortDate = (value: string | null | undefined, year = true) => {
+  const valid = validPaymentDate(value);
+  if (!valid) return "";
+  return (year ? DATE_LONG_UTC : DATE_SHORT_UTC).format(new Date(`${valid}T00:00:00Z`));
+};
+
+// Meta WhatsApp rejects template parameters containing newlines, tabs, 4+ spaces, or empty strings.
+function sanitizeTemplateVar(value: string | null | undefined, fallback = "-") {
+  const cleaned = String(value ?? "").replace(/[\r\n\t]+/g, " ").replace(/ {2,}/g, " ").trim();
+  return cleaned || fallback;
+}
 
 /**
  * One line for the summary message: the oldest invoices first, then "and N more".
@@ -82,16 +97,17 @@ export function invoiceListLine(invoices: SummaryInvoice[], show = LIST_MAX) {
   const sorted = [...invoices].sort((a, b) => String(a.invoice_date ?? "9999").localeCompare(String(b.invoice_date ?? "9999")));
   const entries = sorted.slice(0, show).map((i) => {
     const date = shortDate(i.invoice_date, false);
-    return `${i.invoice.replace(/\s+/g, " ")} ₹${new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(i.outstanding)}${date ? ` (${date})` : ""}`;
+    return `${i.invoice.replace(/[\r\n\t\s]+/g, " ").trim()} ₹${inrCompact(i.outstanding)}${date ? ` (${date})` : ""}`;
   });
   const parts: string[] = [];
   let used = 0;
   for (const entry of entries) {
-    if (used + entry.length + 2 > LIST_CHARS) break;
-    parts.push(entry);
-    used += entry.length + 2;
+    if (parts.length > 0 && used + entry.length + 2 > LIST_CHARS) break;
+    parts.push(entry.slice(0, LIST_CHARS));
+    used += Math.min(entry.length, LIST_CHARS) + 2;
   }
   const rest = sorted.length - parts.length;
+  if (!parts.length) return rest > 0 ? `${rest} invoices` : "-";
   return `${parts.join("; ")}${rest > 0 ? `; and ${rest} more` : ""}`;
 }
 
@@ -103,13 +119,13 @@ export function templateForRow(row: { invoices?: unknown[] | null }, stageTempla
 export function reminderMessageValues(row: MessageRow): Record<Field, string> {
   const invoiceDate = shortDate(row.invoice_date);
   return {
-    customer: row.customer,
-    company: row.company_name,
-    invoice: row.invoice,
-    invoice_date: invoiceDate,
+    customer: sanitizeTemplateVar(row.customer),
+    company: sanitizeTemplateVar(row.company_name),
+    invoice: sanitizeTemplateVar(row.invoice),
+    invoice_date: sanitizeTemplateVar(invoiceDate),
     outstanding: inr(row.outstanding),
     invoice_count: String(row.invoices?.length ?? 1),
-    invoice_list: row.invoices?.length ? invoiceListLine(row.invoices) : row.invoice,
+    invoice_list: sanitizeTemplateVar(row.invoices?.length ? invoiceListLine(row.invoices) : row.invoice),
   };
 }
 
@@ -121,11 +137,12 @@ export function reminderPreview(key: string, row: MessageRow) {
 }
 
 /**
- * Returns the provider reference on acceptance. Throws WhatsappRejectedError
- * when the provider definitely refused (safe to retry after fixing config) and a
- * plain Error when delivery is uncertain (must NOT be resent automatically).
+ * Returns the provider reference on acceptance (or null if provider omitted it).
+ * Throws WhatsappRejectedError when the provider definitely refused (safe to
+ * retry after fixing config) and a plain Error when delivery is uncertain
+ * (must NOT be resent automatically).
  */
-export async function submitReminder(key: string, row: MessageRow, phone: string) {
+export async function submitReminder(key: string, row: MessageRow, phone: string): Promise<string | null> {
   const message = reminderMessages().find((m) => m.key === key);
   const authkey = process.env.MSG91_AUTHKEY;
   const sender = process.env.MSG91_WHATSAPP_NUMBER;
@@ -136,7 +153,7 @@ export async function submitReminder(key: string, row: MessageRow, phone: string
   const response = await fetch("https://control.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/", {
     method: "POST",
     headers: { authkey, "content-type": "application/json" },
-    signal: AbortSignal.timeout(20_000),
+    signal: AbortSignal.timeout(10_000),
     body: JSON.stringify({
       integrated_number: sender,
       content_type: "template",
@@ -158,11 +175,16 @@ export async function submitReminder(key: string, row: MessageRow, phone: string
     }),
   });
   const payload = await response.json().catch(() => null);
-  if ([400, 401, 403, 404, 422].includes(response.status)) {
+  const statusType = String(payload?.type || payload?.status || "").toLowerCase();
+  if (
+    [400, 401, 403, 404, 422].includes(response.status) ||
+    (response.ok && payload && (payload.hasError === true || ["error", "fail", "failed", "rejected"].includes(statusType)))
+  ) {
     throw new WhatsappRejectedError("WhatsApp rejected the template or recipient. Check configuration before retrying.");
   }
-  if (!response.ok || !payload || payload.hasError || !["success", "accepted"].includes(String(payload.type || payload.status || "").toLowerCase())) {
+  if (!response.ok || !payload || payload.hasError || !["success", "accepted"].includes(statusType)) {
     throw new Error("Provider acknowledgement is uncertain. Verify it before resending.");
   }
-  return String(payload.request_id || payload.requestId || payload.message_id || "accepted").slice(0, 200);
+  const ref = String(payload.request_id || payload.requestId || payload.message_id || "").trim();
+  return ref ? ref.slice(0, 200) : null;
 }

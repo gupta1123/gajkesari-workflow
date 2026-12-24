@@ -44,6 +44,7 @@ export function buildLiveCashDiscountDashboard(params: {
     createdProposals,
     connectionStatus: params.connectionStatus,
     lastHeartbeatAt: params.lastHeartbeatAt,
+    mode: params.followUps ? "followups" : "cd",
   });
   // Follow-up access must not expose debit-note history.
   return params.followUps ? followUpsDashboard(dashboard) : { ...dashboard, scanSummary: scan.scanSummary ?? null };

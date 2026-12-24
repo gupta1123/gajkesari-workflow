@@ -1,4 +1,5 @@
 import { browserDatasetIds, resolveTallyTarget } from "@/lib/tally/browser-scope";
+import { businessDateText } from "@/lib/business-date";
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
 import { requireRequestUser } from "@/lib/api/request-auth";
 import {
@@ -220,7 +221,7 @@ export async function POST(request: Request) {
         toNullableText(body.narration, 1000) ??
         `Cash discount reversal against Sales Invoice ${toText(body.linkedInvoiceNumber, 120) || "-"}.`,
       gst_mode: normalizeGstMode(body.gstMode ?? body.gst_mode),
-      debit_note_date: toDateText(body.debitNoteDate ?? body.debit_note_date) ?? new Date().toISOString().slice(0, 10),
+      debit_note_date: toDateText(body.debitNoteDate ?? body.debit_note_date) ?? businessDateText(),
       status: normalizeStatus(body.status),
       tally_open_reference_name: toNullableText(body.tallyOpenReferenceName ?? body.tally_open_reference_name, 500),
       remaining_recoverable_amount: recoverableAmount,

@@ -193,7 +193,16 @@ function createSession(params: {
         else pending.reject(new Error(readableLiveError(message.error)));
         if (cachedSession !== session && session.pending.size === 0) closeSession(session);
       } else if (message.type === "error") {
-        endSession(session, new Error(readableLiveError(message.error || "The live Cash Discount channel failed.")));
+        const err = new Error(readableLiveError(message.error || "The live Cash Discount channel failed."));
+        if (pending) {
+          window.clearTimeout(pending.timeout);
+          pending.cleanup?.();
+          session.pending.delete(requestId);
+          pending.reject(err);
+          if (cachedSession !== session && session.pending.size === 0) closeSession(session);
+        } else {
+          endSession(session, err);
+        }
       }
     } catch {
       endSession(session, new Error("The live Cash Discount channel returned an invalid response."));
@@ -241,12 +250,20 @@ export async function runCashDiscountLiveRequest<T>(request: LiveRequest) {
   request.signal?.throwIfAborted();
   const deadlineAt = Date.now() + (request.operation === "company_check" ? 15_000 : 240_000);
   let authenticationTimer: number | undefined;
+  let onAuthAbort: (() => void) | undefined;
   const session = await Promise.race([
     (async () => { const session = await getLiveSession(request); await session.ready; return session; })(),
     new Promise<never>((_resolve, reject) => {
       authenticationTimer = window.setTimeout(() => reject(new Error("Live Tally authentication timed out. Reconnect and try again.")), AUTH_TIMEOUT_MS);
+      if (request.signal) {
+        onAuthAbort = () => reject(request.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        request.signal.addEventListener("abort", onAuthAbort, { once: true });
+      }
     }),
-  ]).finally(() => window.clearTimeout(authenticationTimer));
+  ]).finally(() => {
+    window.clearTimeout(authenticationTimer);
+    if (onAuthAbort) request.signal?.removeEventListener("abort", onAuthAbort);
+  });
   request.signal?.throwIfAborted();
   return new Promise<T>((resolve, reject) => {
     const requestId = crypto.randomUUID();

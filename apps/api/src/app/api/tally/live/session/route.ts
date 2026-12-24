@@ -7,7 +7,7 @@ import {
 } from "@/lib/cash-discount-customer-scope";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { hashSecret, connectorSupportsReliableActiveCompany, TALLY_CONNECTION_SELECT, type TallyConnectionRow } from "@/lib/tally/connections";
-import { browserOwnsConnection, resolveTallyTarget } from "@/lib/tally/browser-scope";
+import { resolveCollectionsTallyTarget } from "@/lib/tally/browser-scope";
 
 function bearerToken(request: Request) {
   return request.headers.get("x-bridge-token") ??
@@ -32,29 +32,53 @@ export async function POST(request: Request) {
     if (role === "browser") {
       const user = await requireRequestUser(request);
       if (!user) return jsonWithCors(request, { error: "Unauthorized" }, { status: 401 });
-      if (!await browserOwnsConnection(request, user.id, connectionId)) {
-        return jsonWithCors(request, { error: "Pair this browser with its own Tally connector." }, { status: 403 });
-      }
-      const { data, error } = await supabase
-        .from("tally_connections")
-        .select("id, owner_user_id, revoked_at, installation_ref, session_generation, bridge_version")
-        .eq("id", connectionId)
-        .eq("owner_user_id", user.id)
-        .is("revoked_at", null)
-        .maybeSingle();
-      if (error) throw error;
-      if (!data) return jsonWithCors(request, { error: "Tally connection not found." }, { status: 404 });
-      if (!connectorSupportsReliableActiveCompany(data.bridge_version)) return jsonWithCors(request, { error: "Connector update required: install version 0.1.58 or later and re-pair this PC." }, { status: 426 });
-      const target = body.companyName ? await resolveTallyTarget(request, user.id, connectionId, String(body.companyName)) : null;
       const companyName = String(body.companyName ?? "").trim();
-      const customerScope = companyName
-        ? await getCashDiscountCustomerScopeOrDefault({ ownerUserId: user.id, connectionId, companyName })
-        : await getCashDiscountCustomerScopesByCompany({ ownerUserId: user.id, connectionId });
-      return jsonWithCors(request, { authenticated: true, ownerUserId: user.id, connectionId,
-        installationId: data.installation_ref, sessionGeneration: data.session_generation, bridgeVersion: data.bridge_version, target,
+      const skipCustomerScope = body.skipCustomerScope === true;
+      const [resolved, customerScope] = await Promise.all([
+        resolveCollectionsTallyTarget(request, user.id, connectionId, companyName || null, {
+          requireOnline: Boolean(companyName),
+        }).catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : "";
+          if (/pair this browser/i.test(msg)) return { authError: 403 as const, message: "Pair this browser with its own Tally connector." };
+          if (/offline|guid is missing|ambiguous|identity changed|could not be resolved/i.test(msg)) {
+            return { authError: 409 as const, message: msg };
+          }
+          throw err;
+        }),
+        skipCustomerScope
+          ? Promise.resolve(null)
+          : companyName
+            ? getCashDiscountCustomerScopeOrDefault({ ownerUserId: user.id, connectionId, companyName })
+            : getCashDiscountCustomerScopesByCompany({ ownerUserId: user.id, connectionId }),
+      ]);
+      if ("authError" in resolved) {
+        return jsonWithCors(request, { error: resolved.message }, { status: resolved.authError });
+      }
+      if (!connectorSupportsReliableActiveCompany(resolved.bridgeVersion)) {
+        return jsonWithCors(request, { error: "Connector update required: install version 0.1.58 or later and re-pair this PC." }, { status: 426 });
+      }
+      const target = companyName && resolved.companyDatasetId && resolved.companyGuid
+        ? {
+            installationId: resolved.installationId,
+            companyDatasetId: resolved.companyDatasetId,
+            connectionId: resolved.connectionId,
+            sessionGeneration: resolved.sessionGeneration,
+            companyGuid: resolved.companyGuid,
+            companyName,
+          }
+        : null;
+      return jsonWithCors(request, {
+        authenticated: true,
+        ownerUserId: user.id,
+        connectionId,
+        installationId: resolved.installationId,
+        sessionGeneration: resolved.sessionGeneration,
+        bridgeVersion: resolved.bridgeVersion,
+        target,
         customerScope: companyName ? customerScope : null,
         customerScopes: companyName ? null : customerScope,
-        defaultCustomerScope: DEFAULT_CASH_DISCOUNT_CUSTOMER_SCOPE });
+        defaultCustomerScope: DEFAULT_CASH_DISCOUNT_CUSTOMER_SCOPE,
+      });
     }
 
     const token = bearerToken(request);

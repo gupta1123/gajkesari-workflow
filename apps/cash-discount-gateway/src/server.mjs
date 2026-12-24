@@ -6,6 +6,7 @@ const PORT = Number(process.env.CASH_DISCOUNT_GATEWAY_PORT || 3002);
 const HOST = process.env.CASH_DISCOUNT_GATEWAY_HOST || "0.0.0.0";
 let apiBaseUrl = (process.env.CASH_DISCOUNT_API_BASE_URL || "http://localhost:3001").replace(/\/+$/, "");
 const AUTH_TIMEOUT_MS = 10_000;
+const API_OPERATION_TIMEOUT_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 4 * 60_000;
 const MAX_MESSAGE_BYTES = 30 * 1024 * 1024;
 const CONNECTOR_RECONNECT_WAIT_MS = 25_000;
@@ -13,7 +14,6 @@ const CONNECTOR_RECONNECT_WAIT_MS = 25_000;
 const metadata = new WeakMap();
 const connectors = new Map();
 const pending = new Map();
-const activeDebitNotes = new Set();
 
 function send(socket, payload) {
   if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
@@ -24,7 +24,7 @@ function closeWithError(socket, message, code = 1008) {
   socket.close(code, message.slice(0, 120));
 }
 
-async function apiRequest(path, { accessToken, bridgeToken, browserBinding, body }) {
+async function apiRequest(path, { accessToken, bridgeToken, browserBinding, body, timeoutMs = AUTH_TIMEOUT_MS }) {
   const headers = { "Content-Type": "application/json" };
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
   if (bridgeToken) headers["X-Bridge-Token"] = bridgeToken;
@@ -33,7 +33,7 @@ async function apiRequest(path, { accessToken, bridgeToken, browserBinding, body
     method: "POST",
     headers,
     body: JSON.stringify(body),
-    signal: AbortSignal.timeout(AUTH_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
@@ -49,16 +49,13 @@ function clearPending(requestId) {
   if (!item) return null;
   clearTimeout(item.timeout);
   pending.delete(requestId);
-  if (item.debitNoteKey) activeDebitNotes.delete(item.debitNoteKey);
   return item;
 }
 
 function failPending(requestId, error) {
   const item = clearPending(requestId);
   if (!item) return;
-  if (item.operation !== "create_debit_note") {
-    send(item.connector, { type: "cancel", requestId });
-  }
+  send(item.connector, { type: "cancel", requestId });
   console.error(
     `[cash-discount-live] request failed operation=${item.operation} connection=${item.connectionId} request=${requestId} durationMs=${Date.now() - item.startedAt} error=${error instanceof Error ? error.message : String(error)}`
   );
@@ -70,10 +67,41 @@ function failPending(requestId, error) {
   });
 }
 
+const connectorWaiters = new Map();
+
+function notifyConnectorReady(connectionId) {
+  const waiters = connectorWaiters.get(connectionId);
+  if (!waiters) return;
+  connectorWaiters.delete(connectionId);
+  for (const wake of waiters) wake();
+}
+
+function waitForConnectorReady(connectionId, timeoutMs) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      const waiters = connectorWaiters.get(connectionId);
+      if (waiters) {
+        waiters.delete(onWake);
+        if (waiters.size === 0) connectorWaiters.delete(connectionId);
+      }
+      resolve();
+    }, Math.max(1, timeoutMs));
+    function onWake() {
+      clearTimeout(timer);
+      resolve();
+    }
+    let waiters = connectorWaiters.get(connectionId);
+    if (!waiters) {
+      waiters = new Set();
+      connectorWaiters.set(connectionId, waiters);
+    }
+    waiters.add(onWake);
+  });
+}
+
 function startPending({ requestId, browser, connector, connectionId, ownerUserId, accessToken, browserBinding, operation, proposal, payload, deadlineAt }) {
   const timeout = setTimeout(() => failPending(requestId, new Error("The live Tally request timed out.")), Math.max(1, deadlineAt - Date.now()));
   const item = {
-    requestId,
     requestId,
     browser,
     connector,
@@ -123,8 +151,13 @@ async function authenticate(socket, message) {
       companyName: role === "browser" ? String(message.companyName ?? "").trim() : null,
     },
   });
+  if (socket.readyState !== WebSocket.OPEN) return;
+  const authCompanyName = role === "browser" ? String(message.companyName ?? "").trim() : "";
   const meta = {
     authenticated: true,
+    authenticatedAt: Date.now(),
+    authenticatedCompanyName: authCompanyName,
+    authenticatedTarget: session.target ?? null,
     browserBinding: role === "browser" ? String(message.browserBinding || "") : null,
     installationId: session.installationId,
     sessionGeneration: session.sessionGeneration,
@@ -147,6 +180,7 @@ async function authenticate(socket, message) {
     const previous = connectors.get(connectionId);
     if (previous && previous !== socket) closeWithError(previous, "A newer connector live session replaced this one.", 1000);
     connectors.set(connectionId, socket);
+    notifyConnectorReady(connectionId);
   }
   send(socket, { type: "authenticated", role, connectionId });
 }
@@ -190,7 +224,7 @@ async function handleBrowserRequest(socket, message, meta) {
     const giveUpAt = Date.now() + CONNECTOR_RECONNECT_WAIT_MS;
     send(socket, { type: "progress", requestId, message: "Waiting for the Tally connector to reconnect..." });
     while (!connector && Date.now() < giveUpAt && socket.readyState === WebSocket.OPEN) {
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      await waitForConnectorReady(meta.connectionId, Math.min(2000, giveUpAt - Date.now()));
       connector = connectorReady();
     }
     if (socket.readyState !== WebSocket.OPEN) return;
@@ -207,17 +241,40 @@ async function handleBrowserRequest(socket, message, meta) {
   }
 
   const proposal = message.proposal && typeof message.proposal === "object" ? message.proposal : null;
+  const authCompanyName = operation === "company_check" ? "" : String(message.companyName || "").trim();
+
   meta.authorizingRequests ??= new Set();
   meta.cancelledRequests ??= new Set();
   meta.authorizingRequests.add(requestId);
-  const authorized = await apiRequest("/api/tally/live/session", {
-    accessToken: meta.accessToken, browserBinding: meta.browserBinding,
-    body: { role: "browser", connectionId: meta.connectionId,
-      companyName: operation === "company_check" ? "" : String(message.companyName || "") },
-  });
-  meta.authorizingRequests.delete(requestId);
+  let authorized;
+  try {
+    authorized = await apiRequest("/api/tally/live/session", {
+      accessToken: meta.accessToken,
+      browserBinding: meta.browserBinding,
+      body: {
+        role: "browser",
+        connectionId: meta.connectionId,
+        companyName: authCompanyName,
+        skipCustomerScope: operation === "fetch_customer_open_bills" || operation === "ledger_masters" || operation === "company_check",
+      },
+    });
+  } finally {
+    meta.authorizingRequests.delete(requestId);
+  }
   if (meta.cancelledRequests.delete(requestId) || socket.readyState !== WebSocket.OPEN) return;
-  if (authorized.sessionGeneration !== connectorMeta.sessionGeneration || authorized.installationId !== connectorMeta.installationId) {
+  const liveConnector = connectorReady();
+  const liveConnectorMeta = liveConnector ? metadata.get(liveConnector) : null;
+  if (!liveConnector || !liveConnectorMeta) {
+    send(socket, {
+      type: "result",
+      requestId,
+      success: false,
+      error: "The Tally connector disconnected while authorizing the live request. Try again.",
+    });
+    return;
+  }
+  connector = liveConnector;
+  if (authorized.sessionGeneration !== liveConnectorMeta.sessionGeneration || authorized.installationId !== liveConnectorMeta.installationId) {
     send(socket, { type: "result", requestId, success: false, error: "The connector session changed. Reconnect and refresh companies." });
     return;
   }
@@ -238,13 +295,6 @@ async function handleBrowserRequest(socket, message, meta) {
     send(socket, { type: "result", requestId, success: false, error: "The selected company identity changed. Refresh and select it again." });
     return;
   }
-  const debitNoteKey = operation === "create_debit_note"
-    ? `${meta.connectionId}|${String(proposal?.partyLedgerName ?? "").trim().toLowerCase()}|${String(proposal?.linkedInvoiceNumber ?? "").trim().toLowerCase()}`
-    : null;
-  if (debitNoteKey && activeDebitNotes.has(debitNoteKey)) {
-    send(socket, { type: "result", requestId, success: false, error: "A Debit Note for this invoice is already being created." });
-    return;
-  }
 
   const item = startPending({
     requestId,
@@ -260,7 +310,6 @@ async function handleBrowserRequest(socket, message, meta) {
     deadlineAt: Math.min(Date.now() + (operation === "company_check" ? 15_000 : REQUEST_TIMEOUT_MS), Number(message.deadlineAt) || Infinity),
   });
   send(socket, { type: "accepted", requestId, message: "Connected. Waiting for Tally..." });
-  if (item.debitNoteKey) activeDebitNotes.add(item.debitNoteKey);
   const requestedCompanyName = String(message.companyName ?? "").trim();
   const companyKey = requestedCompanyName.toLowerCase().replace(/\s+/g, " ");
   send(connector, {
@@ -326,13 +375,14 @@ async function handleConnectorResult(socket, message, meta) {
       const dashboard = await apiRequest("/api/collections/live/analyse", {
         accessToken: item.accessToken,
         browserBinding: item.browserBinding,
+        timeoutMs: API_OPERATION_TIMEOUT_MS,
         body: {
           connectionId: item.connectionId,
           companyName: message.companyName,
           scan: message.data,
         },
       });
-      clearPending(requestId);
+      if (!clearPending(requestId)) return;
       send(item.browser, { type: "result", requestId, success: true, data: dashboard });
     } catch (error) {
       failPending(requestId, error);
@@ -345,6 +395,7 @@ async function handleConnectorResult(socket, message, meta) {
       const prepared = await apiRequest("/api/collections/live/prepare-debit-note", {
         accessToken: item.accessToken,
         browserBinding: item.browserBinding,
+        timeoutMs: API_OPERATION_TIMEOUT_MS,
         body: {
           connectionId: item.connectionId,
           companyName: message.companyName,
@@ -352,6 +403,7 @@ async function handleConnectorResult(socket, message, meta) {
           scan: message.data,
         },
       });
+      if (!pending.has(requestId)) return;
       item.commandPayload = prepared.commandPayload;
       item.phase = "creating";
       send(item.connector, {
@@ -372,13 +424,15 @@ async function handleConnectorResult(socket, message, meta) {
       const confirmed = await apiRequest("/api/collections/live/confirm-debit-note", {
         accessToken: item.accessToken,
         bridgeToken: connectorMeta?.bridgeToken,
+        browserBinding: item.browserBinding,
+        timeoutMs: API_OPERATION_TIMEOUT_MS,
         body: {
           connectionId: item.connectionId,
           commandPayload: item.commandPayload,
           tallyOutcome: message.data,
         },
       });
-      clearPending(requestId);
+      if (!clearPending(requestId)) return;
       send(item.browser, { type: "result", requestId, success: true, data: confirmed });
     } catch (error) {
       failPending(requestId, error);
@@ -392,14 +446,19 @@ export function startCashDiscountGateway(options = {}) {
   apiBaseUrl = String(options.apiBaseUrl || process.env.CASH_DISCOUNT_API_BASE_URL || "http://localhost:3001")
     .replace(/\/+$/, "");
 
+  const deflateOptions = {
+    threshold: 16 * 1024,
+    serverNoContextTakeover: true,
+    clientNoContextTakeover: true,
+  };
   const server = attachedServer
-    ? new WebSocketServer({ server: attachedServer, path: gatewayPath, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: { threshold: 16 * 1024 } })
+    ? new WebSocketServer({ server: attachedServer, path: gatewayPath, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: deflateOptions })
     : new WebSocketServer({
         host: options.host || HOST,
         port: Number(options.port ?? PORT),
         path: gatewayPath,
         maxPayload: MAX_MESSAGE_BYTES,
-        perMessageDeflate: { threshold: 16 * 1024 },
+        perMessageDeflate: deflateOptions,
       });
 
   server.on("connection", (socket) => {
@@ -473,7 +532,11 @@ export function startCashDiscountGateway(options = {}) {
     }
   }, 30_000);
 
-  server.on("close", () => clearInterval(heartbeat));
+  server.on("close", () => {
+    clearInterval(heartbeat);
+    for (const [requestId] of pending) clearPending(requestId);
+    for (const [connectionId] of connectorWaiters) notifyConnectorReady(connectionId);
+  });
   const location = attachedServer
     ? gatewayPath
     : `ws://${options.host || HOST}:${Number(options.port ?? PORT)}${gatewayPath}`;

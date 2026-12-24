@@ -17,9 +17,10 @@ import { planChronologicalBillAllocations } from "./local-matching/bill-allocati
 import {
   needsKeyReconcile, planEvidenceRefresh, RECONCILE_EVERY_MS,
 } from "./company-evidence-cache.mjs";
-import { getEvidenceStore } from "./company-evidence-store.mjs";
+import { closeEvidenceStores, getEvidenceStore } from "./company-evidence-store.mjs";
+import { normalizeBillRefKey, noteReferences, sale, settlementProof, suggestOnAccount, traceAdvances } from "./settlement-evidence.mjs";
 import { startOperatorWorker, summarizeDashboard } from "./operator-worker.mjs";
-import { buildLiveCashDiscountDashboard, resolveScopedLedgers } from "./operator-analysis.generated.mjs";
+import { analyseCashDiscountNarration, isCashDiscountRecoveryStatus, buildLiveCashDiscountDashboard, resolveScopedLedgers } from "./operator-analysis.generated.mjs";
 import { createCustomerDues } from "./customer-dues.mjs";
 import { applySeparatePaymentDecision } from "./local-matching/duplicate-resolution.mjs";
 import {
@@ -38,7 +39,7 @@ const liveReadContext = new AsyncLocalStorage();
 const commandExecutionContext = new AsyncLocalStorage();
 const liveMasterCache = new Map();
 
-const BRIDGE_VERSION = "0.1.104";
+const BRIDGE_VERSION = "0.1.105";
 const DEFAULT_TALLY_URL = "http://localhost:9000";
 const DEFAULT_HEARTBEAT_INTERVAL_MS = 3_000;
 const MAX_COMMANDS_PER_CYCLE = 50;
@@ -343,39 +344,84 @@ function cleanXmlText(value) {
     .trim();
 }
 
+const TAG_TEXT_REGEX_CACHE = new Map();
+const UDF_TAG_TEXT_REGEX_CACHE = new Map();
+const TAG_TEXTS_REGEX_CACHE = new Map();
+const ATTR_REGEX_CACHE = new Map();
+const BLOCK_REGEX_CACHE = new Map();
+
+function escapeRegexTag(tagName) {
+  return String(tagName).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function getTagText(block, tagName) {
-  const match = block.match(new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "i"));
+  let regex = TAG_TEXT_REGEX_CACHE.get(tagName);
+  if (!regex) {
+    const t = escapeRegexTag(tagName);
+    regex = new RegExp(`<${t}(?:\\s[^>]*)?(?<!\\/)>([\\s\\S]*?)<\\/${t}>`, "i");
+    TAG_TEXT_REGEX_CACHE.set(tagName, regex);
+  }
+  const match = regex.exec(block);
   return match ? cleanXmlText(match[1]) : null;
 }
 
 function getUdfTagText(block, tagName) {
-  const match = block.match(
-    new RegExp(`<(?:UDF:)?${tagName}\\b[^>]*>([\\s\\S]*?)<\\/(?:UDF:)?${tagName}>`, "i")
-  );
+  let regex = UDF_TAG_TEXT_REGEX_CACHE.get(tagName);
+  if (!regex) {
+    const t = escapeRegexTag(tagName);
+    regex = new RegExp(`<(?:UDF:)?${t}(?:\\s[^>]*)?(?<!\\/)>([\\s\\S]*?)<\\/(?:UDF:)?${t}>`, "i");
+    UDF_TAG_TEXT_REGEX_CACHE.set(tagName, regex);
+  }
+  const match = regex.exec(block);
   return match ? cleanXmlText(match[1]) : null;
 }
 
 function getTagTexts(block, tagName) {
-  const matches = [...block.matchAll(new RegExp(`<${tagName}\\b[^>]*>([\\s\\S]*?)<\\/${tagName}>`, "gi"))];
-  return matches.map((match) => cleanXmlText(match[1])).filter(Boolean);
+  let regex = TAG_TEXTS_REGEX_CACHE.get(tagName);
+  if (!regex) {
+    const t = escapeRegexTag(tagName);
+    regex = new RegExp(`<${t}(?:\\s[^>]*)?(?<!\\/)>([\\s\\S]*?)<\\/${t}>`, "gi");
+    TAG_TEXTS_REGEX_CACHE.set(tagName, regex);
+  }
+  regex.lastIndex = 0;
+  const results = [];
+  let match = regex.exec(block);
+  while (match) {
+    const cleaned = cleanXmlText(match[1]);
+    if (cleaned) results.push(cleaned);
+    match = regex.exec(block);
+  }
+  return results;
 }
 
 function getAttribute(block, attributeName) {
-  const match = block.match(new RegExp(`\\b${attributeName}\\s*=\\s*"([^"]*)"`, "i"));
+  let regex = ATTR_REGEX_CACHE.get(attributeName);
+  if (!regex) {
+    const a = escapeRegexTag(attributeName);
+    regex = new RegExp(`\\b${a}\\s*=\\s*"([^"]*)"`, "i");
+    ATTR_REGEX_CACHE.set(attributeName, regex);
+  }
+  const match = regex.exec(block);
   return match ? cleanXmlText(match[1]) : null;
 }
 
 // Master names must round-trip to Tally byte-for-byte (Tally keeps trailing
 // line breaks and repeated spaces in names), so only XML entities are decoded.
 function getExactMasterName(block) {
-  const match = block.match(/\bNAME\s*=\s*"([^"]*)"/i) || block.match(/<NAME\b[^>]*>([\s\S]*?)<\/NAME>/i);
+  const match = block.match(/\bNAME\s*=\s*"([^"]*)"/i) || block.match(/<NAME(?:\s[^>]*)?(?<!\/)>([\s\S]*?)<\/NAME>/i);
   const name = match ? decodeXmlEntities(match[1]) : "";
   return name.trim() ? name : null;
 }
 
 function extractBlocks(xml, tagName) {
+  let regex = BLOCK_REGEX_CACHE.get(tagName);
+  if (!regex) {
+    const t = escapeRegexTag(tagName);
+    regex = new RegExp(`<${t}(?:\\s[^>]*)?(?<!\\/)>[\\s\\S]*?<\\/${t}>`, "gi");
+    BLOCK_REGEX_CACHE.set(tagName, regex);
+  }
+  regex.lastIndex = 0;
   const blocks = [];
-  const regex = new RegExp(`<${tagName}\\b[^>]*>[\\s\\S]*?<\\/${tagName}>`, "gi");
   let match = regex.exec(xml);
 
   while (match) {
@@ -642,11 +688,12 @@ function buildCreateLedgerXml(payload, fallbackCompanyName) {
 function buildDebitNoteXml(payload, fallbackCompanyName) {
   const companyName = payload?.companyName || fallbackCompanyName;
   const voucherDate = toIsoLikeDate(payload?.voucherDate);
-  const partyLedgerName = String(payload?.partyLedgerName || "").trim();
+  // Preserve exact ledger names (including any trailing spaces/newlines stored in Tally).
+  const partyLedgerName = String(payload?.partyLedgerName ?? "");
   // A missed cash discount increases the value of the original sale.  The
   // debit note must therefore credit the Sales ledger used by that invoice,
   // not a generic "Cash Discount Reversal" ledger.
-  const salesLedgerName = String(payload?.salesLedgerName || "").trim();
+  const salesLedgerName = String(payload?.salesLedgerName ?? "");
   const amount = toMoney(payload?.amount);
   const referenceNumber = String(payload?.referenceNumber || "").trim();
   const linkedInvoiceNumber = String(payload?.linkedInvoiceNumber || "").trim();
@@ -656,10 +703,10 @@ function buildDebitNoteXml(payload, fallbackCompanyName) {
       `Cash discount reversal${linkedInvoiceNumber ? ` against Sales Invoice ${linkedInvoiceNumber}` : ""}.`
   ).trim();
 
-  if (!partyLedgerName) {
+  if (!partyLedgerName.trim()) {
     throw new Error("Debit note command requires partyLedgerName.");
   }
-  if (!salesLedgerName) {
+  if (!salesLedgerName.trim()) {
     throw new Error("Debit note command requires the Sales ledger from the original invoice.");
   }
 
@@ -694,7 +741,7 @@ function buildDebitNoteXml(payload, fallbackCompanyName) {
       buildVoucherMessageXml({
         voucherDate,
         voucherType: "Debit Note",
-        referenceNumber,
+        referenceNumber: debitNoteReferenceName,
         narration,
         entries: debitNoteEntries,
         partyLedgerName,
@@ -2996,8 +3043,42 @@ export async function resolveDebitNoteVoucher(tallyUrl, payload, fallbackCompany
   return voucher;
 }
 
-export async function postAndVerifyDebitNote(tallyUrl, payload, post = postDebitNote, lookup = resolveDebitNoteVoucher) {
+export async function postAndVerifyDebitNote(tallyUrl, payload, post = postDebitNote, lookup = resolveDebitNoteVoucher, options = {}) {
   const reference = payload.referenceNumber || payload.linkedInvoiceNumber || "(see invoice)";
+  if (options.checkExisting && String(payload?.referenceNumber || "").trim()) {
+    try {
+      const existing = await lookup(tallyUrl, payload, payload.companyName);
+      if (existing) {
+        return {
+          success: true,
+          alreadyInTally: true,
+          result: {
+            proposalId: payload.proposalId,
+            referenceNumber: reference,
+            alreadyInTally: true,
+            voucherId: existing.masterId,
+            voucherGuid: existing.guid || null,
+            voucherNumber: existing.voucherNumber,
+            openReferenceName: existing.reference || null,
+            voucherReference: existing.reference || null,
+            voucherAlterId: existing.alterId || null,
+            voucherType: existing.voucherType,
+            partyLedgerName: existing.partyLedgerName || null,
+            voucherDate: normalizeDateForCompare(existing.effectiveDate || existing.date),
+          },
+        };
+      }
+    } catch (error) {
+      const msg = String(error?.message || error);
+      if (/more than one tally debit note/i.test(msg)) {
+        return {
+          success: false,
+          error: `Multiple Tally Debit Notes already match reference ${reference}. Review Tally before retrying.`,
+          result: { proposalId: payload.proposalId, reconciliationRequired: true, referenceNumber: reference, detail: msg },
+        };
+      }
+    }
+  }
   let posted;
   try {
     posted = await post(tallyUrl, payload, payload.companyName);
@@ -3087,7 +3168,7 @@ function amountInIndianWords(value) {
     const lakh = Math.floor((input % 10000000) / 100000);
     const thousand = Math.floor((input % 100000) / 1000);
     const rest = input % 1000;
-    if (crore) parts.push(`${underThousand(crore)} Crore`);
+    if (crore) parts.push(`${crore >= 1000 ? whole(crore) : underThousand(crore)} Crore`);
     if (lakh) parts.push(`${underThousand(lakh)} Lakh`);
     if (thousand) parts.push(`${underThousand(thousand)} Thousand`);
     if (rest) parts.push(underThousand(rest));
@@ -3156,15 +3237,17 @@ function buildVerifiedDebitNoteHtml({ companyName, voucher, requestedParty }) {
 }
 
 function assertVerifiedDebitNoteHtml(html, voucher, requestedParty) {
-  const visibleText = decodeXmlEntities(String(html ?? ""))
-    .replace(/<[^>]+>/g, " ")
+  const visibleText = decodeXmlEntities(String(html ?? "").replace(/<[^>]+>/g, " "))
     .replace(/\s+/g, " ")
     .trim()
     .toLowerCase();
   const partyName = debitNotePartyName(voucher, requestedParty);
   const amount = formatIndianAmount(debitNoteVoucherAmount(voucher));
   const expected = ["debit note", voucher.voucherNumber, partyName, amount];
-  const missing = expected.filter((value) => value && !visibleText.includes(String(value).toLowerCase()));
+  const missing = expected.filter((value) => {
+    const normalized = String(value ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+    return normalized && !visibleText.includes(normalized);
+  });
   if (missing.length > 0) {
     throw new Error("Tally Debit Note PDF verification failed: voucher number, customer, or amount is missing from the document.");
   }
@@ -3215,9 +3298,11 @@ async function exportNativeDebitNotePdf(companyName, voucher, requestedParty, re
     requestedParty,
   });
   assertVerifiedDebitNoteHtml(tallyHtml, voucher, requestedParty);
+  const safeVoucherSegment = safeDocumentPathSegment(voucher.voucherNumber || voucher.masterId, "voucher");
+  const safeFileName = `Tally-Debit-Note-${safeVoucherSegment}.pdf`;
   const pdf = await renderTallyPrintToPdf({
     html: tallyHtml,
-    fileName: `Tally-Debit-Note-${voucher.voucherNumber || voucher.masterId}.pdf`,
+    fileName: safeFileName,
   });
   if (!Buffer.isBuffer(pdf) || !pdf.subarray(0, 5).equals(Buffer.from("%PDF-"))) {
     throw new Error("The desktop connector could not render the verified Tally Debit Note into a PDF.");
@@ -3229,7 +3314,7 @@ async function exportNativeDebitNotePdf(companyName, voucher, requestedParty, re
     nativePdfBase64: pdf.toString("base64"),
     nativePdfSha256: createHash("sha256").update(pdf).digest("hex"),
     nativePdfByteSize: pdf.length,
-    nativePdfFileName: `Tally-Debit-Note-${voucher.voucherNumber || voucher.masterId}.pdf`,
+    nativePdfFileName: safeFileName,
   };
 }
 
@@ -4053,18 +4138,24 @@ function voucherLedgerEntries(block) {
 }
 
 function isLikelyTaxLedgerName(ledgerName) {
-  return /(?:^|\s)(?:gst|cgst|sgst|igst|utgst|cess|tax)(?:\s|$)/i.test(String(ledgerName || ""));
+  return /(?:^|[\s\-_@(/])(?:gst|cgst|sgst|igst|utgst|cess|tax|tds|tcs|round(?:ing)?\s*off)(?:$|[\s\-_@)%/0-9])/i.test(
+    String(ledgerName || "")
+  );
 }
 
 function salesLedgerFromInvoiceVoucher(voucher, partyLedgerName) {
-  const nonPartyEntries = voucherLedgerEntries(voucher).filter(
-    (entry) => normalizeLooseName(entry.ledgerName) !== normalizeLooseName(partyLedgerName)
+  const partyKey = normalizeLooseName(partyLedgerName);
+  const nonPartyCredits = voucherLedgerEntries(voucher).filter(
+    (entry) => !entry.isDebit && normalizeLooseName(entry.ledgerName) !== partyKey && !isLikelyTaxLedgerName(entry.ledgerName)
   );
-  // A Sales voucher can contain output-tax ledgers as well. Prefer its first
-  // non-tax credit ledger, which is the original Sales ledger in Tally's
-  // accounting export.
-  const salesEntry = nonPartyEntries.find((entry) => !entry.isDebit && !isLikelyTaxLedgerName(entry.ledgerName));
-  return salesEntry?.ledgerName || null;
+  if (!nonPartyCredits.length) return null;
+  // Sort largest credit first so ancillary lines like "Sales Freight" never shadow the primary Sales ledger.
+  nonPartyCredits.sort((a, b) => b.amount - a.amount);
+  const namedSales = nonPartyCredits.find(
+    (entry) => /\bsales?\b/i.test(entry.ledgerName) && !/\b(?:freight|packing|forwarding|discount|transport|loading|unloading|handling|courier)\b/i.test(entry.ledgerName)
+  );
+  if (namedSales) return namedSales.ledgerName;
+  return nonPartyCredits[0]?.ledgerName || null;
 }
 
 function indexInvoiceNarrations(xml, requestedLedgerByKey) {
@@ -4390,26 +4481,16 @@ async function fetchCustomerOpenBillsFromTally(config, commandPayload = {}, depe
     requestedDateFrom ||
     earliestBillDate(dependencies.forceVoucherEvidence ? billBlocks : fallbackBlocks);
   const voucherExport = dependencies.voucherExport || (evidenceLedgerNames.length > 0
-    ? dependencies.forceVoucherEvidence
-      ? await exportCompactCashDiscountEvidenceXml(
-          tallyUrl,
-          {
-            companyName,
-            dateFrom: evidenceDateFrom,
-            dateTo: asOfDate,
-          },
-          exportCollection
-        )
-      : await exportTargetedBillEvidenceXml(
-          tallyUrl,
-          {
-            companyName,
-            ledgerNames: evidenceLedgerNames,
-            dateFrom: evidenceDateFrom,
-            dateTo: asOfDate,
-          },
-          exportCollection
-        )
+    ? await exportTargetedBillEvidenceXml(
+        tallyUrl,
+        {
+          companyName,
+          ledgerNames: evidenceLedgerNames,
+          dateFrom: evidenceDateFrom,
+          dateTo: asOfDate,
+        },
+        exportCollection
+      )
     : { xml: "", batchCount: 0 });
   const {
     narrationByBill,
@@ -4524,8 +4605,19 @@ function followupDueDate(block) {
 
 // Only attribute a whole sales line to one bill if its allocations explain it.
 // Monetary values stay in paise until the final result.
+function invoiceDifferencePaise(customer, reference, source, pending) {
+  if (!source || source.value <= 0) return 0;
+  const refKey = normalizeBillRefKey(reference);
+  let explained = source.value;
+  for (const applied of customer.applied.get(refKey) || []) {
+    explained += applied.value;
+  }
+  return pending - explained;
+}
+
 function invoiceHistory(customer, reference, source, pending) {
   if (!source || source.value <= 0) return null;
+  const refKey = normalizeBillRefKey(reference);
   const events = [];
   const add = (kind, voucher, value, ref, extra = {}) => events.push({
     kind, number: voucher.number, date: voucher.date, type: voucher.type,
@@ -4537,16 +4629,19 @@ function invoiceHistory(customer, reference, source, pending) {
   const original = single ? source.line.amount : source.value;
   add(single ? "Sale" : "Bill opened", source, original, reference);
   for (const offset of single ? offsets : []) {
-    const credit = customer.sources.get(offset.ref);
-    const advance = credit && /^advance$/i.test(credit.kind);
-    const note = credit && /credit\s*note/i.test(credit.type);
-    if (credit && credit.value < 0) {
-      add(advance ? "Advance received" : note ? "Credit note issued" : "Credit created", credit, -credit.value, offset.ref);
+    if (offset.unresolved || !offset.funding?.length) {
+      customer.review = "Review the advance reference in Tally.";
+      add("Other adjustment", source, offset.value, offset.ref);
+      continue;
     }
-    add(advance ? "Advance applied" : note ? "Credit note applied" : "Other adjustment", source, offset.value, offset.ref);
+    for (const { source: credit, used } of offset.funding) {
+      const note = /credit\s*note/i.test(credit.type);
+      add(credit.opening ? "Opening credit" : note ? "Credit note issued" : "Advance received", credit, used, offset.ref);
+      add(note ? "Credit note applied" : "Advance applied", source, used, offset.ref);
+    }
   }
   let explained = source.value;
-  for (const applied of customer.applied.get(reference) || []) {
+  for (const applied of customer.applied.get(refKey) || []) {
     const { type, line, value } = applied;
     explained += value;
     const kind = value >= 0 ? "Debit adjustment" :
@@ -4560,27 +4655,111 @@ function invoiceHistory(customer, reference, source, pending) {
   return { original: original / 100, single, events, difference: (pending - explained) / 100 };
 }
 
+const FOLLOWUP_RAW_SNAPSHOT_CACHE = new Map();
+const FOLLOWUP_RECONCILED_CACHE = new Map();
+const MAX_FOLLOWUP_CACHE_ENTRIES = 12;
+
+function setBoundedCache(map, key, value, max = MAX_FOLLOWUP_CACHE_ENTRIES) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+}
+
+function evictStaleCompanyCacheEntries(map, prefix, keepKey) {
+  for (const existingKey of [...map.keys()]) {
+    if (existingKey.startsWith(prefix) && existingKey !== keepKey) {
+      map.delete(existingKey);
+    }
+  }
+}
+
+function normalizeFollowupLookupKey(value) {
+  return String(value || "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function extractInvoiceSerial(reference) {
+  // Strip trailing FY suffix like "/25-26", "-2025-26", "/26-27" before reading the invoice serial.
+  const cleaned = String(reference || "").trim().replace(/(?:[/-])\d{2,4}[-/]\d{2,4}$/, "");
+  const match = cleaned.match(/(?:^|[/-])(\d+)$/);
+  return match ? Number(match[1]) : NaN;
+}
+
+const VOUCHER_SKIP_REGEX = /<(?:ISCANCELLED|ISOPTIONAL|ISDELETED)(?:\s[^>]*)?>\s*yes\s*<\//i;
+
 // Tally's Bill collection omits on-account entries. Only the unallocated
 // portion of a voucher can explain a difference from the ledger closing.
-export function reconcileFollowupBalances(names, bills, ledgers, vouchers) {
-  const customers = new Map(names.map(name => [name, {
-    entries: [], sources: new Map(), applied: new Map(), receipts: new Map(), closing: null, incomplete: false, onAccount: 0,
-  }]));
+export function reconcileFollowupBalances(names, bills, ledgers, vouchers, options = {}) {
+  const canonicalByKey = new Map();
+  const customers = new Map();
+  for (const name of names) {
+    const key = normalizeFollowupLookupKey(name);
+    if (!key || canonicalByKey.has(key)) continue;
+    canonicalByKey.set(key, name);
+    customers.set(key, {
+      name,
+      allocations: [], uncertain: new Set(), open: new Set(), namedNotes: [], review: null,
+      entries: [], sources: new Map(), applied: new Map(), receipts: new Map(), closing: null, incomplete: false, onAccount: 0,
+    });
+  }
   for (const ledger of extractBlocks(ledgers, "LEDGER")) {
-    const customer = customers.get(getExactMasterName(ledger)?.trim());
+    const customer = customers.get(normalizeFollowupLookupKey(getExactMasterName(ledger)));
     if (!customer) continue;
-    const raw = getTagText(ledger, "CLOSINGBALANCE");
+    const master = ledger.replace(/<BILLALLOCATIONS\.LIST(?:\s[^>]*)?(?<!\/)>[\s\S]*?<\/BILLALLOCATIONS\.LIST>/gi, "");
+    const raw = getTagText(master, "CLOSINGBALANCE");
     customer.closing = raw ? signedPaise(raw) : /<CLOSINGBALANCE\b/i.test(ledger) ? 0 : null;
+    const opening = signedPaise(getTagText(master, "OPENINGBALANCE"));
+    if (opening !== null) {
+      let residual = opening;
+      const line = { allocations: [] };
+      for (const item of extractBlocks(ledger, "BILLALLOCATIONS.LIST")) {
+        if (/^<BILLALLOCATIONS\.LIST\b[^>]*>\s*<\/BILLALLOCATIONS\.LIST>$/i.test(item.trim())) continue;
+        const ref = getTagText(item, "NAME");
+        const value = signedPaise(getTagText(item, "OPENINGBALANCE"));
+        if (value === null || !ref) { customer.incomplete = true; continue; }
+        residual -= value;
+        const refKey = normalizeBillRefKey(ref);
+        if (value < 0) customer.allocations.push({ ref, value, kind: "Advance", opening: true,
+          line, type: "Opening credit", date: options.start, order: -1, number: null });
+        else if (value > 0 && refKey && !customer.sources.has(refKey)) {
+          customer.sources.set(refKey, { ref, value, kind: "Opening", opening: true,
+            line: { amount: value, allocations: [], remainder: 0 }, type: "Opening balance", date: options.start, order: -1, number: ref });
+        }
+      }
+      if (residual) {
+        customer.onAccount += residual;
+        customer.entries.push({ kind: "On account", date: options.start, type: "Opening balance",
+          reference: "Opening balance", amount: residual / 100 });
+      }
+    }
   }
   for (const voucher of vouchers) {
-    if (["ISCANCELLED", "ISOPTIONAL", "ISDELETED"].some(tag => /^yes$/i.test(getTagText(voucher, tag)))) continue;
-    const type = getTagText(voucher, "VOUCHERTYPENAME") || "";
-    const number = getTagText(voucher, "VOUCHERNUMBER");
-    const date = parseTallyDate(getTagText(voucher, "DATE"));
-    for (const line of extractBlocks(voucher, "ALLLEDGERENTRIES.LIST")) {
-      const customer = customers.get(getTagText(line, "LEDGERNAME"));
+    if (VOUCHER_SKIP_REGEX.test(voucher)) continue;
+    const ledgerLines = extractBlocks(voucher, "ALLLEDGERENTRIES.LIST");
+    let matchedAny = false;
+    let type = null, number = null, date = null, masterOrder = 0, narrationLoaded = false, narration = null;
+    const getNarration = () => {
+      if (!narrationLoaded) {
+        narration = getTagText(voucher, "NARRATION");
+        narrationLoaded = true;
+      }
+      return narration;
+    };
+    for (const line of ledgerLines) {
+      const lineLedgerName = getTagText(line, "LEDGERNAME");
+      const customer = customers.get(normalizeFollowupLookupKey(lineLedgerName));
       if (!customer) continue;
-      const amount = signedPaise(getTagText(line.split("<BILLALLOCATIONS.LIST")[0], "AMOUNT"));
+      if (!matchedAny) {
+        matchedAny = true;
+        type = getTagText(voucher, "VOUCHERTYPENAME") || "";
+        number = getTagText(voucher, "VOUCHERNUMBER");
+        date = parseTallyDate(getTagText(voucher, "DATE"));
+        masterOrder = Number(getTagText(voucher, "MASTERID")) || 0;
+      }
+      const lineHeader = line.replace(/<BILLALLOCATIONS\.LIST(?:\s[^>]*)?(?<!\/)>[\s\S]*?<\/BILLALLOCATIONS\.LIST>/gi, "");
+      const amount = signedPaise(getTagText(lineHeader, "AMOUNT"));
       if (amount === null) { customer.incomplete = true; continue; }
       const allocationLine = { amount, allocations: [], remainder: 0 };
       let remainder = amount;
@@ -4590,64 +4769,98 @@ export function reconcileFollowupBalances(names, bills, ledgers, vouchers) {
         const value = signedPaise(getTagText(allocation, "AMOUNT"));
         const ref = getTagText(allocation, "NAME");
         if (!ref || value === null) { customer.incomplete = true; continue; }
+        const refKey = normalizeBillRefKey(ref);
         remainder -= value;
-        allocationLine.allocations.push({ kind, ref, value });
-        const allocationInfo = { type, number, date, kind, value, line: allocationLine };
+        const allocationInfo = { type, number, date, kind, ref, value, line: allocationLine,
+          order: masterOrder };
+        allocationLine.allocations.push(allocationInfo);
+        customer.allocations.push(allocationInfo);
         if (/^agst ref$/i.test(kind)) {
-          if (!customer.applied.has(ref)) customer.applied.set(ref, []);
-          customer.applied.get(ref).push(allocationInfo);
+          if (!customer.applied.has(refKey)) customer.applied.set(refKey, []);
+          customer.applied.get(refKey).push(allocationInfo);
         }
         if (/^agst ref$/i.test(kind) && /receipt/i.test(type) && value < 0) {
-          const receipt = customer.receipts.get(ref) || { paise: 0, date: null };
+          const receipt = customer.receipts.get(refKey) || { paise: 0, date: null };
           receipt.paise -= value;
           if (date && (!receipt.date || date > receipt.date)) receipt.date = date;
-          customer.receipts.set(ref, receipt);
+          customer.receipts.set(refKey, receipt);
         }
         if (/^(new ref|advance)$/i.test(kind)) {
-          const source = { ...allocationInfo, narration: getTagText(voucher, "NARRATION") };
-          customer.sources.set(ref, customer.sources.has(ref) ? null : source);
+          const source = { ...allocationInfo, narration: getNarration() };
+          if (sale(source)) {
+            if (customer.sources.has(refKey)) customer.uncertain.add(refKey);
+            if (options.cd) source.salesLedger = salesLedgerFromInvoiceVoucher(voucher, lineLedgerName);
+            customer.sources.set(refKey, source);
+          } else if (!customer.sources.has(refKey)) customer.sources.set(refKey, source);
         }
       }
       allocationLine.remainder = remainder;
+      if (/credit\s*note/i.test(type)) {
+        const serials = noteReferences(getNarration());
+        if (serials.size) customer.namedNotes.push({ serials, refs: new Set(allocationLine.allocations
+          .filter(a => /^agst ref$/i.test(a.kind) && a.value < 0).map(a => normalizeBillRefKey(a.ref))) });
+      }
       if (remainder) {
         customer.onAccount += remainder;
         customer.entries.push({ kind: "On account", reference: number, date, type, amount: remainder / 100 });
       }
     }
   }
+  for (const customer of customers.values()) {
+    traceAdvances(customer);
+    if (!customer.namedNotes.length) continue;
+    for (const [refKey, source] of customer.sources) {
+      if (!sale(source)) continue;
+      const serial = extractInvoiceSerial(source.number || source.ref);
+      if (Number.isFinite(serial) && customer.namedNotes.some(note => note.serials.has(serial) && !note.refs.has(refKey))) {
+        customer.uncertain.add(refKey);
+        customer.review = "Check the invoices named on the credit note against its Tally allocations.";
+      }
+    }
+  }
   const byLedger = Object.fromEntries(names.map(ledgerName => [ledgerName, emptyOpenBillBucket(ledgerName)]));
   for (const block of extractBlocks(bills, "BILL")) {
-    const name = billLedgerName(block);
-    const customer = customers.get(name);
+    const rawBillName = billLedgerName(block);
+    const customer = customers.get(normalizeFollowupLookupKey(rawBillName));
     if (!customer) continue;
+    const name = customer.name;
     const amount = signedPaise(getTagText(block, "CLOSINGBALANCE"));
     if (amount === null) { customer.incomplete = true; continue; }
     if (!amount) continue;
     const bill = toOpenBill(block, name);
     if (!bill) { customer.incomplete = true; continue; }
     const reference = bill.referenceName;
-    const source = customer.sources.get(reference);
+    const refKey = normalizeBillRefKey(reference);
+    if (customer.open.has(refKey) || customer.uncertain.has(refKey)) customer.review ||= "Review duplicate bill references in Tally.";
+    customer.open.add(refKey);
+    const source = customer.sources.get(refKey);
     const type = source?.type || getTagText(block, "VOUCHERTYPENAME") || "";
     const date = bill.invoiceDate || bill.receiptDate || source?.date;
     let kind;
     if (amount < 0) {
       kind = bill.kind === "advance" ? "Advance" : /credit\s*note/i.test(type) ? "Credit note" : "Other credit";
-    } else if (bill.kind === "bill" && /sales|invoice/i.test(type) && !/credit|purchase|return/i.test(type)) {
+    } else if (bill.kind === "bill" && ((source?.opening && source.value > 0) || (/sales|invoice/i.test(type) && !/credit|purchase|return/i.test(type)))) {
       kind = "Invoice";
-      const receipt = customer.receipts.get(reference);
+      const receipt = customer.receipts.get(refKey);
       byLedger[name].openBills.push({ ...bill, receiptDate: receipt?.date || null,
         matchedReceiptAmount: receipt ? receipt.paise / 100 : null,
         settledAmount: bill.originalAmount > amount / 100 ? Math.round(bill.originalAmount * 100 - amount) / 100 : null,
         narration: source?.narration, sourceVoucherType: type,
-        voucherNumber: source?.number || bill.voucherNumber, pendingAmount: amount / 100 });
+        voucherNumber: source?.number || bill.voucherNumber, pendingAmount: amount / 100,
+        ...(options.cd && sale(source) ? settlementProof(customer, reference, source, amount) : {}) });
     } else {
       kind = "Other debit";
     }
+    const cdDiff = options.cd && kind === "Invoice" ? invoiceDifferencePaise(customer, reference, source, amount) : 0;
     customer.entries.push({ kind, reference, date, type, number: source?.number, amount: amount / 100,
-      ...(kind === "Invoice" ? { tallyDueDate: followupDueDate(block),
-        history: invoiceHistory(customer, reference, source, amount) } : {}) });
+      ...(kind === "Invoice"
+        ? options.cd
+          ? (cdDiff ? { history: { difference: cdDiff / 100 } } : {})
+          : { tallyDueDate: followupDueDate(block), history: invoiceHistory(customer, reference, source, amount) }
+        : {}) });
   }
-  for (const [name, customer] of customers) {
+  for (const customer of customers.values()) {
+    const name = customer.name;
     const { entries, closing, incomplete, onAccount } = customer;
     const total = entries.reduce((sum, item) => sum + Math.round(item.amount * 100), 0);
     const verified = !incomplete && closing !== null && total === closing;
@@ -4656,8 +4869,33 @@ export function reconcileFollowupBalances(names, bills, ledgers, vouchers) {
     const hold = !verified ? "Unable to verify the balance against Tally."
       : closing <= 0 ? "No net amount due."
       : credits ? "Review unapplied credits in Tally."
-      : onAccount || entries.some(item => item.kind === "Other debit") ? "Review other debit balances in Tally." : null;
+      : onAccount || entries.some(item => item.kind === "Other debit") ? "Review other debit balances in Tally."
+      : customer.review || (entries.some(e => e.history?.difference) ? "Review unexplained invoice adjustments in Tally." : null);
+    const suggestions = verified && !customer.review ? suggestOnAccount(entries, onAccount) : [];
+    if (options.cd) {
+      const bucket = byLedger[name];
+      bucket.settledBills = [];
+      for (const [refKey, source] of customer.sources) {
+        if (!sale(source) || customer.open.has(refKey) || !/rtgs|r[.\s]*t[.\s]*g[.\s]*s/i.test(source.narration || "")) continue;
+        const proof = settlementProof(customer, source.ref, source, 0);
+        bucket.settledBills.push({ ...proof, referenceName: source.ref, voucherNumber: source.number || source.ref,
+          invoiceDate: source.date, narration: source.narration, sourceVoucherType: source.type,
+          pendingAmount: 0, status: "settled" });
+      }
+      // Net zero is normal for a paid invoice. A late payment may still
+      // require recovery, but unassigned money cannot establish its timing.
+      const reason = !verified ? "Unable to verify the balance against Tally."
+        : credits ? "Review unapplied credits in Tally." : customer.review ||
+        (onAccount || entries.some(e => e.history?.difference)
+          ? "Review customer adjustments in Tally." : null);
+      bucket.settlementCheck = { verified, credits: credits / 100, reason, suggestions };
+      for (const row of [...bucket.openBills, ...bucket.settledBills]) {
+        if (reason || !row.sourceSalesLedgerName) row.invoiceEvidenceAmbiguous = true;
+      }
+      continue;
+    }
     byLedger[name].balance = { entries, verified, hold, credits: credits / 100,
+      suggestions,
       net: verified ? closing / 100 : null, ledger: closing === null ? null : closing / 100,
       difference: closing === null ? null : (closing - total) / 100, onAccount: onAccount / 100 };
   }
@@ -4679,25 +4917,134 @@ export async function readFollowupBalances(tallyUrl, company, ledgerNames, depen
   const exportCollection = dependencies.exportCollection || exportTallyCollection;
   const counters = () => readTallyChangeCounters(tallyUrl, companyName, exportCollection, company.guid);
   const before = await counters();
-  const read = async (tallyType, fetchFields) => {
-    dependencies.signal?.throwIfAborted();
-    const xml = await exportCollection(tallyUrl, { companyName, dateTo: asOfDate, tallyType,
-      collectionName: "Gajkesari Followup " + tallyType, fetchFields, timeoutMs: 120000 });
-    if (!/<COLLECTION\b/i.test(xml) || !/<\/ENVELOPE>/i.test(xml)) throw new Error("Incomplete Tally balance export.");
-    return xml;
-  };
-  dependencies.onProgress?.("Checking bills and ledger balances…");
-  const bills = await read("Bill", "Name,Parent,LedgerName,BillDate,DueDate,BillDueDate,OpeningBalance,ClosingBalance,IsAdvance,BillType,VoucherTypeName");
-  const ledgers = await read("Ledger", "Name,ClosingBalance");
-  const evidence = await refreshCompanyEvidence({ tallyUrl, companyName, evidenceFrom, asOfDate, exportCollection,
-    dependencies: { ...dependencies, counters: before, followUps: true, prepareDues: true,
-      cacheDir: path.join(dependencies.cacheDir || CONFIG_DIR, "followup-evidence", company.guid, company.financialYear) } });
-  const after = await counters();
-  if (before.altVchId !== after.altVchId || before.altMstId !== after.altMstId) {
-    throw new Error("Tally changed during the balance check. Refresh and try again.");
+  const canUseSnapshotCache = !dependencies.exportCollection && !dependencies.bypassCache;
+  const companyCachePrefix = `${tallyUrl}|${company.guid}|${company.financialYear}|`;
+  const cacheBaseKey = `${companyCachePrefix}${asOfDate}|${before.altVchId}|${before.altMstId}|${dependencies.cacheDir || CONFIG_DIR}`;
+  const namesHash = createHash("sha1").update([...names].sort().join("\0")).digest("hex");
+  const reconciledKey = `${cacheBaseKey}|cd=${Boolean(dependencies.cd)}|${namesHash}`;
+
+  if (canUseSnapshotCache) {
+    const cachedResult = FOLLOWUP_RECONCILED_CACHE.get(reconciledKey);
+    if (cachedResult) {
+      return {
+        ...cachedResult,
+        checkedAt: new Date().toISOString(),
+        queryDiagnostics: {
+          ...cachedResult.queryDiagnostics,
+          snapshotCache: "reconciled_hit",
+        },
+      };
+    }
   }
-  return { byLedger: reconcileFollowupBalances(names, bills, ledgers, evidence.vouchers),
-    checkedAt: new Date().toISOString(), queryDiagnostics: { evidenceCache: { mode: evidence.mode, vouchersRead: evidence.vouchersRead, cachedVouchers: evidence.cachedVouchers } } };
+
+  let bills, ledgers, evidence, snapshotCacheMode = "miss";
+  const cachedRaw = canUseSnapshotCache ? FOLLOWUP_RAW_SNAPSHOT_CACHE.get(cacheBaseKey) : null;
+  if (cachedRaw) {
+    ({ bills, ledgers, evidence } = cachedRaw);
+    snapshotCacheMode = "raw_hit";
+  } else {
+    const read = async (tallyType, fetchFields) => {
+      dependencies.signal?.throwIfAborted();
+      const xml = await exportCollection(tallyUrl, { companyName, dateFrom: evidenceFrom, dateTo: asOfDate, tallyType,
+        collectionName: "Gajkesari Followup " + tallyType, fetchFields, timeoutMs: 120000 });
+      if (!/<COLLECTION\b/i.test(xml) || !/<\/ENVELOPE>/i.test(xml)) throw new Error("Incomplete Tally balance export.");
+      return xml;
+    };
+    dependencies.onProgress?.("Checking bills and ledger balances…");
+    bills = await read("Bill", "Name,Parent,LedgerName,BillDate,DueDate,BillDueDate,OpeningBalance,ClosingBalance,IsAdvance,BillType,VoucherTypeName");
+    ledgers = await read("Ledger", "Name,ClosingBalance,OpeningBalance,BillAllocations.Name,BillAllocations.OpeningBalance");
+    evidence = await refreshCompanyEvidence({ tallyUrl, companyName, evidenceFrom, asOfDate, exportCollection,
+      dependencies: { ...dependencies, counters: before, followUps: true, prepareDues: false, allowSyncKeyReconcile: false,
+        cacheDir: path.join(dependencies.cacheDir || CONFIG_DIR, "followup-evidence", company.guid, company.financialYear) } });
+    const after = await counters();
+    if (before.altVchId !== after.altVchId || before.altMstId !== after.altMstId) {
+      throw new Error("Tally changed during the balance check. Refresh and try again.");
+    }
+    if (canUseSnapshotCache) {
+      evictStaleCompanyCacheEntries(FOLLOWUP_RAW_SNAPSHOT_CACHE, companyCachePrefix, cacheBaseKey);
+      setBoundedCache(FOLLOWUP_RAW_SNAPSHOT_CACHE, cacheBaseKey, { bills, ledgers, evidence }, 4);
+    }
+  }
+
+  const byLedger = reconcileFollowupBalances(names, bills, ledgers, evidence.vouchers, { start: evidenceFrom, cd: dependencies.cd });
+
+  // Targeted delete self-heal: only run when AltVchID actually moved with a
+  // counter gap (counterMovedBy > deltaCount), meaning a voucher could have been
+  // hard-deleted in Tally. Never re-scan Tally on permanently unverified ledgers
+  // when no voucher was deleted.
+  let healedCustomers = 0;
+  const mayHaveDeletedVoucher = (evidence.mode === "delta" || evidence.mode === "extended") && (evidence.counterMovedBy || 0) > (evidence.deltaCount || 0);
+  if (canUseSnapshotCache && mayHaveDeletedVoucher) {
+    const unverified = names.filter((name) => {
+      const bucket = byLedger[name];
+      if (!bucket) return false;
+      return dependencies.cd ? !bucket.settlementCheck?.verified : !bucket.balance?.verified;
+    });
+    if (unverified.length > 0 && unverified.length <= 200) {
+      const batches = chunkValues(unverified, 20);
+      for (const [batchIdx, batch] of batches.entries()) {
+        try {
+          dependencies.signal?.throwIfAborted();
+          dependencies.onProgress?.(`Rechecking ${unverified.length} customer(s) in Tally (${batchIdx + 1}/${batches.length})…`);
+          const entryFilter = "GajkesariTargetedPartyEntry";
+          const voucherFilter = "GajkesariTargetedPartyVoucher";
+          const targetedXml = await exportCollection(tallyUrl, {
+            companyName,
+            tallyType: "Voucher",
+            dateFrom: evidenceFrom,
+            dateTo: asOfDate,
+            collectionName: "Gajkesari Targeted Customer Recheck",
+            fetchFields: COMPANY_SCAN_EVIDENCE_FIELDS,
+            formulae: [
+              { name: entryFilter, formula: buildRequestedLedgerFormula(batch, ["$LedgerName"]) },
+              { name: voucherFilter, formula: `$$FilterCount:AllLedgerEntries:${entryFilter} > 0` },
+            ],
+            filterNames: [voucherFilter],
+            timeoutMs: 30_000,
+          });
+          if (/<COLLECTION\b/i.test(targetedXml) && /<\/ENVELOPE>/i.test(targetedXml)) {
+            const freshVouchers = extractBlocks(targetedXml, "VOUCHER");
+            const rechecked = reconcileFollowupBalances(batch, bills, ledgers, freshVouchers, {
+              start: evidenceFrom,
+              cd: dependencies.cd,
+            });
+            for (const name of batch) {
+              const freshBucket = rechecked[name];
+              const nowVerified = dependencies.cd
+                ? Boolean(freshBucket?.settlementCheck?.verified)
+                : Boolean(freshBucket?.balance?.verified);
+              if (nowVerified) {
+                byLedger[name] = freshBucket;
+                healedCustomers += 1;
+              }
+            }
+          }
+        } catch {
+          // Keep the conservative unverified hold if targeted recheck fails.
+        }
+      }
+      if (healedCustomers > 0) {
+        // Evict stale raw snapshot so a subsequent switch between Follow-ups and CD does not reuse unhealed cached vouchers.
+        FOLLOWUP_RAW_SNAPSHOT_CACHE.delete(cacheBaseKey);
+      }
+    }
+  }
+
+  const result = {
+    byLedger,
+    ...(dependencies.cd ? { settlementSnapshot: { ...before, asOfDate, financialYear: company.financialYear } } : {}),
+    checkedAt: new Date().toISOString(),
+    queryDiagnostics: {
+      snapshotCache: snapshotCacheMode,
+      healedCustomers,
+      evidenceCache: { mode: evidence.mode, vouchersRead: evidence.vouchersRead, cachedVouchers: evidence.cachedVouchers },
+    },
+  };
+  if (canUseSnapshotCache) {
+    evictStaleCompanyCacheEntries(FOLLOWUP_RECONCILED_CACHE, companyCachePrefix, reconciledKey);
+    setBoundedCache(FOLLOWUP_RECONCILED_CACHE, reconciledKey, result);
+  }
+  return result;
 }
 
 
@@ -4705,7 +5052,7 @@ export async function readFollowupBalances(tallyUrl, company, ledgerNames, depen
 // matter how many customers it covers, so three exports replace hundreds of
 // per-customer batches. The existing open-bill logic then builds the result.
 const COMPANY_SCAN_EVIDENCE_FIELDS =
-  "MasterID,AlterID,GUID,Date,EffectiveDate,VoucherTypeName,VoucherNumber,Reference,Narration,PartyLedgerName,AllLedgerEntries.LedgerName,AllLedgerEntries.Amount,AllLedgerEntries.IsDeemedPositive,AllLedgerEntries.BillAllocations.Name,AllLedgerEntries.BillAllocations.BillType,AllLedgerEntries.BillAllocations.Amount";
+  "MasterID,AlterID,GUID,Date,EffectiveDate,VoucherTypeName,VoucherNumber,Reference,Narration,PartyLedgerName,IsCancelled,IsOptional,IsDeleted,AllLedgerEntries.LedgerName,AllLedgerEntries.Amount,AllLedgerEntries.IsDeemedPositive,AllLedgerEntries.BillAllocations.Name,AllLedgerEntries.BillAllocations.BillType,AllLedgerEntries.BillAllocations.Amount";
 
 function dateRangeChunks(fromIso, toIso, months = 2) {
   const chunks = [];
@@ -4734,7 +5081,8 @@ async function readTallyChangeCounters(tallyUrl, companyName, exportCollection, 
   const rawVoucherId = getTagText(block, "ALTVCHID");
   const rawMasterId = getTagText(block, "ALTMSTID");
   const companyGuid = getTagText(block, "GUID") || null;
-  if (expectedGuid && (companyGuid?.trim().toLowerCase() !== expectedGuid ||
+  const expectedGuidNormalized = expectedGuid ? String(expectedGuid).trim().toLowerCase() : null;
+  if (expectedGuidNormalized && (companyGuid?.trim().toLowerCase() !== expectedGuidNormalized ||
       !/^\d+$/.test(rawVoucherId || "") || !/^\d+$/.test(rawMasterId || "") ||
       !Number.isSafeInteger(Number(rawVoucherId)) || !Number.isSafeInteger(Number(rawMasterId)))) {
     throw new Error("Tally did not provide valid change counters for the active company.");
@@ -4757,14 +5105,15 @@ function refreshCompanyEvidence(args) {
 }
 
 async function refreshCompanyEvidenceNow({ tallyUrl, companyName, evidenceFrom, asOfDate, exportCollection, dependencies }) {
-  const store = getEvidenceStore({ dir: dependencies.cacheDir || CONFIG_DIR, companyName });
   const counters = dependencies.counters || await readTallyChangeCounters(tallyUrl, companyName, exportCollection);
+  const store = getEvidenceStore({ dir: dependencies.cacheDir || CONFIG_DIR, companyName, companyGuid: counters.companyGuid });
   let cache = dependencies.forceRebuild ? null : store.meta;
   const plan = planEvidenceRefresh({ cache, counters, companyGuid: counters.companyGuid, neededFrom: evidenceFrom, asOfDate });
   if (!plan.cache) cache = store.reset({ companyName, companyGuid: counters.companyGuid });
   const previousFrom = cache.coveredFrom;
+  const previousTo = cache.coveredTo;
   const previousAltVchId = cache.altVchId;
-  const stats = { mode: plan.mode, reason: plan.reason, backend: store.backend, readCalls: 0, vouchersRead: 0, reconciled: false, removed: 0 };
+  const stats = { mode: plan.mode, reason: plan.reason, backend: store.backend, readCalls: 0, vouchersRead: 0, reconciled: false, removed: 0, counterMovedBy: 0, deltaCount: 0 };
 
   const collect = (xml) => {
     const blocks = extractBlocks(xml, "VOUCHER");
@@ -4796,9 +5145,7 @@ async function refreshCompanyEvidenceNow({ tallyUrl, companyName, evidenceFrom, 
     return xml;
   };
 
-  const evidenceFields = dependencies.followUps
-    ? COMPANY_SCAN_EVIDENCE_FIELDS + ",IsCancelled,IsOptional,IsDeleted"
-    : COMPANY_SCAN_EVIDENCE_FIELDS;
+  const evidenceFields = COMPANY_SCAN_EVIDENCE_FIELDS;
   let chunkNumber = 0;
   for (const range of plan.ranges) {
     const chunks = dateRangeChunks(range.from, range.to);
@@ -4809,22 +5156,35 @@ async function refreshCompanyEvidenceNow({ tallyUrl, companyName, evidenceFrom, 
   }
 
   const windowFrom = previousFrom && previousFrom < evidenceFrom ? previousFrom : evidenceFrom;
-  let reconcile = dependencies.prepareDues && plan.mode !== "rebuilt" &&
+  const windowTo = previousTo && previousTo > asOfDate ? previousTo : asOfDate;
+  const allowSyncKeyReconcile = dependencies.allowSyncKeyReconcile !== false;
+  let reconcile = allowSyncKeyReconcile && dependencies.prepareDues && plan.mode !== "rebuilt" &&
     Date.now() - (cache.lastReconciledAt || 0) >= RECONCILE_EVERY_MS;
   if (plan.deltaAfter !== null) {
     dependencies.onProgress?.("Reading vouchers changed in Tally since the last scan...");
     const changedCount = collect(await read("Changed", {
-      fetchFields: evidenceFields, dateFrom: windowFrom, dateTo: asOfDate,
+      fetchFields: evidenceFields, dateFrom: windowFrom, dateTo: windowTo,
       formulae: [{ name: "GajkesariAfterAlterId", formula: `$AlterID > ${plan.deltaAfter}` }],
       filterNames: ["GajkesariAfterAlterId"],
     }));
-    reconcile ||= needsKeyReconcile({ cache, counterMovedBy: counters.altVchId - previousAltVchId, deltaCount: changedCount });
+    stats.counterMovedBy = Math.max(0, counters.altVchId - previousAltVchId);
+    stats.deltaCount = changedCount;
+    if (allowSyncKeyReconcile) {
+      reconcile ||= needsKeyReconcile({ cache, counterMovedBy: stats.counterMovedBy, deltaCount: changedCount });
+    }
   }
   if (reconcile) {
-    dependencies.onProgress?.("Checking for vouchers deleted in Tally...");
-    const keysXml = await read("Keys", { fetchFields: "MasterID,AlterID,GUID", dateFrom: windowFrom, dateTo: asOfDate });
-    const present = new Set(extractBlocks(keysXml, "VOUCHER").map(evidenceVoucherKey).filter(Boolean));
-    stats.removed = store.dropMissing(present, { from: windowFrom, to: asOfDate });
+    const keyChunks = dateRangeChunks(windowFrom, windowTo);
+    const present = new Set();
+    for (const [index, chunk] of keyChunks.entries()) {
+      dependencies.onProgress?.(`Checking for vouchers deleted in Tally (${index + 1}/${keyChunks.length})...`);
+      const keysXml = await read(`Keys ${index + 1}`, { fetchFields: "MasterID,AlterID,GUID", dateFrom: chunk.dateFrom, dateTo: chunk.dateTo });
+      for (const block of extractBlocks(keysXml, "VOUCHER")) {
+        const key = evidenceVoucherKey(block);
+        if (key) present.add(key);
+      }
+    }
+    stats.removed = store.dropMissing(present, { from: windowFrom, to: windowTo });
     stats.reconciled = true;
     cache.lastReconciledAt = Date.now();
   }
@@ -4849,7 +5209,7 @@ async function fetchCompanyOpenBillsScan(config, commandPayload = {}, dependenci
   if (!dependencies.prepareDues && scopeNames.length === 0) throw new Error("Company scan requires scopeLedgerNames.");
   const companyName = commandPayload.companyName || null;
   const tallyUrl = normalizeTallyUrl(commandPayload.tallyUrl || config.tallyUrl);
-  const asOfDate = normalizeDateForCompare(commandPayload.asOfDate || commandPayload.dateTo) || new Date().toISOString().slice(0, 10);
+  const asOfDate = normalizeDateForCompare(commandPayload.asOfDate || commandPayload.dateTo) || new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
   const exportCollection = dependencies.exportCollection || exportTallyCollection;
 
   dependencies.onProgress?.("Reading every open bill in Tally...");
@@ -5329,6 +5689,31 @@ async function fetchBankReconciliationVouchers(
   };
 }
 
+function toCollectionsLiveMaster(master, type) {
+  if (type === "group") {
+    return {
+      name: master.name,
+      guid: master.guid || null,
+      parent: master.parent || null,
+      type,
+    };
+  }
+  const srcRaw = master?.raw || {};
+  const raw = {};
+  if (srcRaw.phone) raw.phone = srcRaw.phone;
+  if (srcRaw.email) raw.email = srcRaw.email;
+  if (srcRaw.contactPerson) raw.contactPerson = srcRaw.contactPerson;
+  if (typeof srcRaw.billWiseEnabled === "boolean") raw.billWiseEnabled = srcRaw.billWiseEnabled;
+  return {
+    name: master.name,
+    guid: master.guid || null,
+    parent: master.parent || null,
+    type,
+    ...(master.gstin ? { gstin: master.gstin } : {}),
+    ...(Object.keys(raw).length > 0 ? { raw } : {}),
+  };
+}
+
 function toBankStatementLiveMaster(master, type) {
   const billWiseEnabled = master?.raw?.billWiseEnabled;
   return {
@@ -5530,16 +5915,19 @@ async function collectTallyMasters(config, commandPayload = {}) {
       companyName,
     })]);
   };
+  const isFastProfile = fieldProfile === "bank_statement" || fieldProfile === "collections";
   const ledgerFetchFields = fieldProfile === "bank_statement"
     ? "Name,Parent,GUID,IsBillWiseOn"
-    : "Name,Parent,GUID,ClosingBalance,PartyGSTIN,IsBillWiseOn,BankName,Bank,BankerName,BankAccountNumber,AccountNumber,BankAccountNo,BankAcNo,AcNumber,IFSCCODE,IFSCODE,IFSC,BankIFSCCODE,BranchName,BankBranchName,Branch,BankAccHolderName,BankAccountName,BankAccountHolderName,AccountHolderName,Email,EmailId,LedgerEmail,LedgerEmailId,LedgerMobile,Mobile,MobileNo,PhoneNumber,Phone,LedgerPhone,ContactPerson,Contact,AttentionTo,Address,Address1,Address2,Address3,Address4,Pincode,TaxType,GSTDutyHead,RateOfTaxCalculation";
+    : fieldProfile === "collections"
+      ? "Name,Parent,GUID,IsBillWiseOn,PartyGSTIN,Email,LedgerMobile,Mobile,PhoneNumber,Phone,LedgerPhone,ContactPerson"
+      : "Name,Parent,GUID,ClosingBalance,PartyGSTIN,IsBillWiseOn,BankName,Bank,BankerName,BankAccountNumber,AccountNumber,BankAccountNo,BankAcNo,AcNumber,IFSCCODE,IFSCODE,IFSC,BankIFSCCODE,BranchName,BankBranchName,Branch,BankAccHolderName,BankAccountName,BankAccountHolderName,AccountHolderName,Email,EmailId,LedgerEmail,LedgerEmailId,LedgerMobile,Mobile,MobileNo,PhoneNumber,Phone,LedgerPhone,ContactPerson,Contact,AttentionTo,Address,Address1,Address2,Address3,Address4,Pincode,TaxType,GSTDutyHead,RateOfTaxCalculation";
   fetchMaster("ledgerXml", "ledger", "Gajkesari Ledgers Sync", ledgerFetchFields);
   fetchMaster("groupXml", "group", "Gajkesari Groups Sync", "Name,Parent,GUID");
   fetchMaster("stockItemXml", "stock_item", "Gajkesari Stock Items Sync",
     "Name,Parent,GUID,BaseUnits,OriginalBaseUnits,GSTHSNCode,HSNCode,GSTTaxRate,RateOfTaxCalculation,IsGSTApplicable");
   fetchMaster("unitXml", "unit", "Gajkesari Units Sync", "Name,GUID,OriginalName,DecimalPlaces,IsSimpleUnit");
   fetchMaster("voucherTypeXml", "voucher_type", "Gajkesari Voucher Types Sync", "Name,Parent,GUID");
-  if (shouldFetch("ledger") && fieldProfile !== "bank_statement") {
+  if (shouldFetch("ledger") && !isFastProfile) {
     fetches.push(["companyXml", () => exportTallyCollection(tallyUrl, {
       collectionName: "Gajkesari Company Profile Sync",
       tallyType: "Company",
@@ -5548,7 +5936,7 @@ async function collectTallyMasters(config, commandPayload = {}) {
     }).catch(() => "")]);
   }
   let resolved;
-  if (fieldProfile === "bank_statement") {
+  if (isFastProfile) {
     resolved = {};
     for (const [key, request] of fetches) {
       const startedAt = Date.now();
@@ -6001,6 +6389,48 @@ async function assertCommandTarget(config, command) {
   if (active.length !== 1 || String(active[0].guid || "").toLowerCase() !== target.companyGuid) {
     throw new Error("The active company GUID does not match this command. Switch Tally to the intended company.");
   }
+  return active[0];
+}
+
+export async function checkDiscountBeforeImport(tallyUrl, company, payload, dependencies = {}) {
+  const today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+  const snapshot = payload.settlementSnapshot;
+  if (!company?.guid || company.companyName !== payload.companyName ||
+      (payload.sourceProposal?.financialYear && payload.sourceProposal.financialYear !== company.financialYear)) {
+    throw new Error("The Tally company or financial year changed. Review the debit note again.");
+  }
+  // The server already checked this exact snapshot. If counters match, return immediately.
+  // If only altVchId/altMstId moved (e.g. Debit Note #2+ in a bulk approval batch),
+  // fall through to single-customer recalculation when customer/invoice identity is present.
+  if (snapshot) {
+    const current = await readTallyChangeCounters(tallyUrl, company.companyName,
+      dependencies.exportCollection || exportTallyCollection, company.guid.toLowerCase());
+    const sameContext =
+      String(snapshot.companyGuid || "").trim().toLowerCase() === String(current.companyGuid || "").trim().toLowerCase() &&
+      snapshot.financialYear === company.financialYear &&
+      snapshot.asOfDate === today;
+    if (sameContext && current.altVchId === snapshot.altVchId && current.altMstId === snapshot.altMstId) {
+      return;
+    }
+    if (!sameContext || !payload.partyLedgerName || !payload.linkedInvoiceNumber) {
+      throw new Error("Tally changed after approval. Refresh and review the debit note again.");
+    }
+  }
+  // Older approval paths or post-batch-write rechecks recalculate this customer from Tally.
+  const name = payload.partyLedgerName;
+  const read = await (dependencies.readBalances || readFollowupBalances)(tallyUrl, company, [name], { cd: true });
+  const bucket = read.byLedger[name] || Object.entries(read.byLedger || {}).find(([k]) => normalizeFollowupLookupKey(k) === normalizeFollowupLookupKey(name))?.[1];
+  const check = bucket?.settlementCheck;
+  const matches = [...(bucket?.openBills || []), ...(bucket?.settledBills || [])]
+    .filter(row => normalizeBillRefKey(row.referenceName) === normalizeBillRefKey(payload.linkedInvoiceNumber) && row.invoiceDate === payload.linkedInvoiceDate);
+  if (!check?.verified || check.reason || check.credits || matches.length !== 1 || matches[0].invoiceEvidenceAmbiguous) {
+    throw new Error(check?.reason || "Review the invoice allocations in Tally before recovering CD.");
+  }
+  const analysis = analyseCashDiscountNarration({ ...matches[0], today });
+  if (!isCashDiscountRecoveryStatus(analysis.deterministicStatus) ||
+      Math.round(Number(payload.amount) * 100) !== Math.round(analysis.reversalPlan?.totalReversalRequired * 100)) {
+    throw new Error("The payment or recovery amount changed. Review the invoice again.");
+  }
 }
 
 async function runCommand(config, command, options = {}) {
@@ -6009,8 +6439,13 @@ async function runCommand(config, command, options = {}) {
 
 async function executeCommand(config, command, options = {}) {
   if (!command) return;
+  let activeCompany;
   try {
-    await assertCommandTarget(config, command);
+    activeCompany = await assertCommandTarget(config, command);
+    if (command.commandType === "create_debit_note" && command.payload.operation !== "export_native_pdf" &&
+        (command.payload.settlementSnapshot || command.payload.linkedInvoiceNumber || /^cash_discount_/.test(command.payload.reasonCode || ""))) {
+      await checkDiscountBeforeImport(config.tallyUrl, activeCompany, command.payload);
+    }
   } catch (error) {
     await sendCommandResult(config, command, { success: false, error: error.message, result: { beforeExecution: true } });
     return;
@@ -6143,7 +6578,9 @@ async function executeCommand(config, command, options = {}) {
 
   if (command.commandType === "fetch_customer_open_bills") {
     try {
-      const outcome = await fetchCustomerOpenBillsFromTally(config, command.payload);
+      const outcome = command.payload.queryPurpose === "cd_balances"
+        ? { success: true, result: await readFollowupBalances(config.tallyUrl, activeCompany, command.payload.ledgerNames, { cd: true }) }
+        : await fetchCustomerOpenBillsFromTally(config, command.payload);
       await sendCommandResult(config, command, outcome);
       const fetchedLedgerCount = Array.isArray(outcome.result?.ledgerNames) ? outcome.result.ledgerNames.length : 1;
       console.log(
@@ -6353,7 +6790,7 @@ async function executeCommand(config, command, options = {}) {
   }
 
   if (command.commandType === "create_debit_note") {
-    const outcome = await postAndVerifyDebitNote(config.tallyUrl, command.payload);
+    const outcome = await postAndVerifyDebitNote(config.tallyUrl, command.payload, postDebitNote, resolveDebitNoteVoucher, { checkExisting: true });
     await sendCommandResult(config, command, outcome);
     return;
   }
@@ -6644,8 +7081,8 @@ function createExclusiveScheduler(options = {}) {
         const index = queue.indexOf(entry);
         if (index < 0) return;
         queue.splice(index, 1);
-        entry.reject(new Error("Tally is busy. This request waited 15 seconds; try again when the current operation finishes."));
-      }, Math.min(15_000, Math.max(1, (lifecycle.deadlineAt || Infinity) - Date.now())));
+        entry.reject(new Error("Tally is busy. This request waited 60 seconds; try again when the current operation finishes."));
+      }, Math.min(60_000, Math.max(1, (lifecycle.deadlineAt || Infinity) - Date.now())));
     }
     queue.push(entry);
     scheduleNext();
@@ -6770,23 +7207,41 @@ function startTallyLiveChannel(config, executeExclusive, options = {}) {
             Array.isArray(message.payload?.requestedMasterTypes) && message.payload.requestedMasterTypes.length > 0
               ? message.payload.requestedMasterTypes
               : ["ledger", "group"];
+          const requestedProfile = String(message.payload?.fieldProfile || "").trim();
+          const isCollectionsMasterRead = requestedProfile === "collections";
           const isBankStatementMasterRead =
+            !isCollectionsMasterRead &&
             requestedMasterTypes.length === 2 &&
             requestedMasterTypes.includes("ledger") &&
             requestedMasterTypes.includes("group") &&
             message.payload?.persistSnapshot !== true;
+          const resolvedFieldProfile = requestedProfile || (isBankStatementMasterRead ? "bank_statement" : "");
           const cacheKey = JSON.stringify([message.target.installationId, message.target.companyGuid,
-            message.target.sessionGeneration, [...requestedMasterTypes].sort(), message.payload?.fieldProfile || ""]);
+            message.target.sessionGeneration, [...requestedMasterTypes].sort(), resolvedFieldProfile]);
           const cached = liveMasterCache.get(cacheKey);
-          const cacheable = message.payload?.persistSnapshot !== true && message.payload?.forceRefresh !== true;
-          const masters = cacheable && cached && Date.now() - cached.fetchedAt < 15_000 ? cached.masters : await collectTallyMasters(config, {
+          const canCacheMasters = message.payload?.persistSnapshot !== true;
+          const cacheable = canCacheMasters && message.payload?.forceRefresh !== true;
+          let currentAltMstId = null;
+          if (canCacheMasters && isCollectionsMasterRead) {
+            try {
+              const counters = await readTallyChangeCounters(normalizeTallyUrl(config.tallyUrl), activeCompany.companyName, exportTallyCollection, message.target.companyGuid);
+              currentAltMstId = counters.altMstId;
+            } catch { /* fall through to TTL check */ }
+          }
+          const cacheHit = Boolean(
+            cacheable && cached && (
+              (isCollectionsMasterRead && currentAltMstId !== null && cached.altMstId === currentAltMstId) ||
+              (!isCollectionsMasterRead && Date.now() - cached.fetchedAt < 15_000)
+            )
+          );
+          const masters = cacheHit ? cached.masters : await collectTallyMasters(config, {
             companyName: message.companyName,
             requestedMasterTypes,
-            fieldProfile: message.payload?.fieldProfile || (isBankStatementMasterRead ? "bank_statement" : ""),
+            fieldProfile: resolvedFieldProfile,
           });
-          if (cacheable && masters !== cached?.masters) {
+          if (canCacheMasters && !cacheHit) {
             if (liveMasterCache.size >= 4) liveMasterCache.delete(liveMasterCache.keys().next().value);
-            liveMasterCache.set(cacheKey, { masters, fetchedAt: Date.now() });
+            liveMasterCache.set(cacheKey, { masters, fetchedAt: Date.now(), altMstId: currentAltMstId });
           }
           const requestedTypes = new Set(requestedMasterTypes);
           const masterPayload = {};
@@ -6819,10 +7274,14 @@ function startTallyLiveChannel(config, executeExclusive, options = {}) {
           );
           const responseLedgers = isBankStatementMasterRead
             ? masters.ledgers.map((master) => toBankStatementLiveMaster(master, "ledger"))
-            : masters.ledgers;
+            : isCollectionsMasterRead
+              ? masters.ledgers.map((master) => toCollectionsLiveMaster(master, "ledger"))
+              : masters.ledgers;
           const responseGroups = isBankStatementMasterRead
             ? masters.groups.map((master) => toBankStatementLiveMaster(master, "group"))
-            : masters.groups;
+            : isCollectionsMasterRead
+              ? masters.groups.map((master) => toCollectionsLiveMaster(master, "group"))
+              : masters.groups;
           const response = {
             source: "live_tally",
             companyName: message.companyName,
@@ -6835,10 +7294,10 @@ function startTallyLiveChannel(config, executeExclusive, options = {}) {
             units: masters.units,
             companyProfile: masters.companyProfile,
           };
-          // Bank Statements consumes the top-level ledgers/groups. Do not add
-          // the legacy nested copy here: it doubled an already-large 12k row
-          // WebSocket message and caused Heroku to terminate the live socket.
-          if (!isBankStatementMasterRead) {
+          // Bank Statements and Collections consume the top-level ledgers/groups.
+          // Do not add the legacy nested copy here: it doubled an already-large
+          // 12k row WebSocket message and caused Heroku to terminate the live socket.
+          if (!isBankStatementMasterRead && !isCollectionsMasterRead) {
             response.masters = {
               ledgers: responseLedgers,
               groups: responseGroups,
@@ -6846,8 +7305,7 @@ function startTallyLiveChannel(config, executeExclusive, options = {}) {
               units: masters.units,
             };
           }
-          log("info", `Live ledger response size: ${Buffer.byteLength(JSON.stringify(response))} bytes.`);
-          await assertCompany();
+          if (!isCollectionsMasterRead) await assertCompany();
           return response;
         }
         if (operation === "verify_bank_transaction") {
@@ -6874,14 +7332,14 @@ function startTallyLiveChannel(config, executeExclusive, options = {}) {
           const companyScan = payload.queryStrategy === "company_scan";
           const tallyUrl = normalizeTallyUrl(config.tallyUrl);
           const financialYear = payload.financialYear || message.financialYear;
-          if (payload.queryPurpose === "followup_balances") {
+          if (["followup_balances", "cd_balances"].includes(payload.queryPurpose)) {
             if (financialYear && financialYear !== activeCompany.financialYear) {
-              throw new Error("Select the same financial year in Tally and Payment Follow-ups.");
+              throw new Error("Select the same financial year in Tally and Collections.");
             }
             const result = await readFollowupBalances(tallyUrl, {
               ...activeCompany, guid: message.target.companyGuid,
             }, companyScan ? payload.scopeLedgerNames : payload.ledgerNames, {
-              signal: controller.signal, onProgress,
+              signal: controller.signal, onProgress, cd: payload.queryPurpose === "cd_balances",
             });
             await assertCompany();
             return result;
@@ -6980,6 +7438,7 @@ function startTallyLiveChannel(config, executeExclusive, options = {}) {
       });
       socket.addEventListener("message", (event) => {
         if (socket !== attemptSocket || stopped) return;
+        if (observation.state === "authenticated") armWatchdog(attemptSocket, 75_000);
         try {
           const message = JSON.parse(String(event.data || "{}"));
           if (message.type === "authenticated") {
@@ -7081,7 +7540,11 @@ async function processClaimedCommands(config, commands, options = {}, executeExc
   for (const command of commands) {
     if (command.commandType === "post_bank_voucher") continue;
     try {
-      await runBackgroundTask(() => runCommand(config, command, options));
+      if (command.commandType === "export_debit_note_pdf") {
+        await runCommand(config, command, options);
+      } else {
+        await runBackgroundTask(() => runCommand(config, command, options));
+      }
     } catch (error) {
       console.error(
         `Command ${command.id} failed without blocking the remaining queue: ${
@@ -7329,7 +7792,7 @@ function createBridgeRunner(options = {}) {
   const customerDues = createCustomerDues({
     dir: path.join(options.appUserDataPath || CONFIG_DIR, "customer-dues"),
     normalizeLedger: normalizeLooseName,
-    today: () => new Date().toISOString().slice(0, 10),
+    today: () => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }),
     async readActiveCompany() {
       const readiness = await duesTallyTask(() => testTally(tallyUrl));
       duesCompany = readiness.companyLoaded
@@ -7398,17 +7861,16 @@ function createBridgeRunner(options = {}) {
         const customers=resolveScopedLedgers(masters,context.scope);
         if (!customers.length) throw Error("No customers match the selected scope.");
         const names=customers.map(row=>row.name);
-        const guardCounters=()=>readTallyChangeCounters(tallyUrl,company.companyName,exportTallyCollection,company.guid);
-        const before=await guardCounters();
-        const scan=await fetchCompanyOpenBillsScan(config,{companyName:company.companyName,scopeLedgerNames:names},{
-          signal,onProgress:progress,forceRebuild:true,cacheDir:path.join(options.appUserDataPath||CONFIG_DIR,"support-evidence",
-            createHash("sha256").update(JSON.stringify([company.guid,company.financialYear])).digest("hex"))});
-        const buckets=scan.result.byLedger;
+        const scan=await readFollowupBalances(tallyUrl,company,names,{
+          signal,onProgress:progress,forceRebuild:true,cd:operation==="discount",
+          cacheDir:path.join(options.appUserDataPath||CONFIG_DIR,"support-evidence")});
+        const buckets=scan.byLedger;
         if (Object.keys(buckets).length!==names.length || Object.values(buckets).some(b=>b.complete===false)) throw Error("Incomplete bill scan. Retry before relying on totals.");
-        const after=await guardCounters();
-        if(before.altVchId!==after.altVchId || before.altMstId!==after.altMstId)throw Error("Tally changed during this scan. Retry.");
+        for (const bucket of Object.values(buckets)) {
+          if (bucket.balance?.hold) for (const bill of bucket.openBills) bill.invoiceEvidenceAmbiguous = true;
+        }
         const dashboard=buildLiveCashDiscountDashboard({connectionId:config.connectionId,companyName:company.companyName,financialYear:company.financialYear,
-          scan:{openBillsResult:scan.result,ledgers:customers},proposalRows:context.proposals,followUps:false});
+          scan:{openBillsResult:scan,ledgers:customers},proposalRows:context.proposals,followUps:false});
         result=summarizeDashboard(dashboard,job,customers,buckets);
       } else throw Error("Unknown support operation.");
       await check();
@@ -7455,6 +7917,7 @@ function createBridgeRunner(options = {}) {
     clearInterval(livenessTimer);
     clearInterval(commandPollTimer);
     clearInterval(leaseTimer);
+    closeEvidenceStores();
     if (typeof options.onStop === "function") {
       options.onStop({ reason, error, timestamp: new Date().toISOString() });
     }

@@ -6,7 +6,7 @@ export function classifyPaymentNarration(value: string | null | undefined) {
   const text = String(value ?? '').toUpperCase().replace(/\bR[.\s]*T[.\s]*G[.\s]*S\b/g, 'RTGS').replace(/[.\s_-]+/g, ' ').trim();
   // Our recovery voucher quotes the source narration; that quote must never
   // turn the recovery itself into another discounted invoice.
-  if (text.startsWith('CASH DISCOUNT RECOVERY AGAINST INVOICE')) return { category: null, ambiguous: false } as const;
+  if (text.includes('CASH DISCOUNT RECOVERY AGAINST INVOICE')) return { category: null, ambiguous: false } as const;
   const advance = /\bADVANCE RTGS\b/.test(text);
   const sameDay = /\bSAME DAY RTGS\b/.test(text);
   if (advance && sameDay) return { category: null, ambiguous: true } as const;
@@ -14,7 +14,7 @@ export function classifyPaymentNarration(value: string | null | undefined) {
 }
 
 export function isNonSalesVoucher(type: string | null | undefined) {
-  return ['debitnote','creditnote','receipt','payment','journal','purchase','contra'].includes(String(type ?? '').toLowerCase().replace(/[\s_-]+/g,''));
+  return /\b(?:debit\s*note|credit\s*note|receipt|payment|journal|purchase|contra)\b/i.test(String(type ?? ''));
 }
 
 export function validPaymentDate(value: string | null | undefined) {

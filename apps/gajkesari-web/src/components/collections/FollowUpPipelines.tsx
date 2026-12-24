@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
 import { apiFetch } from "@/lib/api-client";
 import { loadLiveCashDiscountDashboard, peekLiveDashboard, type ScanInfo, type CustomerBalance } from "@/lib/cash-discount-live-dashboard";
 import { resolveTallyConnectionId } from "@/lib/resolve-tally-connection";
@@ -85,12 +85,18 @@ const DELIVERY_LABEL: Record<NonNullable<FollowupAttempt["delivery_status"]>, { 
 const attemptLabel = (attempt: FollowupAttempt) =>
   attempt.status === "accepted" && attempt.delivery_status ? DELIVERY_LABEL[attempt.delivery_status] : ATTEMPT_LABEL[attempt.status];
 
+const INR_FMT_2 = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 });
+const NUM_FMT_FIXED_2 = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const DATE_FMT = new Intl.DateTimeFormat("en-IN", { day: "2-digit", month: "short", year: "numeric" });
+const SHORT_DATE_FMT = new Intl.DateTimeFormat("en-IN", { day: "numeric", month: "short" });
+const DATETIME_FMT = new Intl.DateTimeFormat("en-IN", { dateStyle: "medium", timeStyle: "short" });
+
 const money = (value: number | null | undefined) =>
-  value == null ? "Not checked" : new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 2 }).format(value);
+  value == null ? "Not checked" : INR_FMT_2.format(value);
 const fmtDate = (value: string | null | undefined) =>
-  value ? new Date(`${value.slice(0, 10)}T00:00:00`).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" }) : "—";
+  value ? DATE_FMT.format(new Date(`${value.slice(0, 10)}T00:00:00`)) : "—";
 const fmtDateTime = (value: string | null | undefined) =>
-  value ? new Date(value).toLocaleString("en-IN", { dateStyle: "medium", timeStyle: "short" }) : "—";
+  value ? DATETIME_FMT.format(new Date(value)) : "—";
 // Large balances read better as lakh or crore.
 const shortMoney = (value: number) =>
   value >= 1e7 ? `₹${(value / 1e7).toFixed(2)} crore` : value >= 1e5 ? `₹${(value / 1e5).toFixed(2)} lakh` : money(value);
@@ -137,8 +143,8 @@ type ListedInvoice = { invoice: string; invoice_date: string | null; outstanding
 function invoiceListLine(invoices: ListedInvoice[]) {
   const sorted = [...invoices].sort((a, b) => String(a.invoice_date ?? "9999").localeCompare(String(b.invoice_date ?? "9999")));
   const entries = sorted.slice(0, 20).map((item) => {
-    const date = item.invoice_date ? new Date(`${item.invoice_date}T00:00:00`).toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "";
-    return `${item.invoice} ₹${new Intl.NumberFormat("en-IN", { maximumFractionDigits: 2 }).format(item.outstanding)}${date ? ` (${date})` : ""}`;
+    const date = item.invoice_date ? SHORT_DATE_FMT.format(new Date(`${item.invoice_date}T00:00:00`)) : "";
+    return `${item.invoice} ₹${NUM_FMT_FIXED_2.format(item.outstanding)}${date ? ` (${date})` : ""}`;
   });
   const parts: string[] = [];
   let used = 0;
@@ -159,7 +165,7 @@ const templateKeyFor = (row: { invoices?: ListedInvoice[] | null }, stageTemplat
 function messageText(template: string | undefined, row: { customer: string; invoice: string; invoice_date: string | null; outstanding: number | null; invoices?: ListedInvoice[] | null }, company: string) {
   const values: Record<string, string> = {
     customer: row.customer, company, invoice: row.invoice, invoice_date: fmtDate(row.invoice_date),
-    outstanding: new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(row.outstanding ?? 0),
+    outstanding: NUM_FMT_FIXED_2.format(row.outstanding ?? 0),
     invoice_count: String(row.invoices?.length ?? 1),
     invoice_list: row.invoices?.length ? invoiceListLine(row.invoices) : row.invoice,
   };
@@ -172,7 +178,13 @@ function WhatsappBubble({ name, phone, text }: { name: string; phone: string; te
   const initials = name.split(" ").map((word) => word[0]).join("").slice(0, 2).toUpperCase();
   return (
     <div className="wa">
-      <div className="wa-bar"><span className="wa-av">{initials}</span><div className="wa-who"><b>{name}</b><small>{maskPhone(phone)}</small></div></div>
+      <div className="wa-bar">
+        <span className="wa-av">{initials}</span>
+        <div className="wa-who">
+          <b>{name}</b>
+          <small>{phone ? maskPhone(phone) : "Enter WhatsApp number"}</small>
+        </div>
+      </div>
       <div className="wa-body">
         <div className="wa-day">Today</div>
         <div className="wa-msg">{text.split("\n").map((line, index) => <span key={index}>{line}<br /></span>)}</div>
@@ -214,6 +226,7 @@ export function FollowUpPipelines() {
   const [enrolling, setEnrolling] = useState<{ ids: string[]; once: boolean; customers?: boolean } | null>(null);
   const [view, setView] = useState<"invoice" | "customer">("customer");
   const [opened, setOpened] = useState<Set<string>>(new Set());
+  const [expandedAll, setExpandedAll] = useState<Set<string>>(new Set());
   const [billId, setBillId] = useState("");
   const [phones, setPhones] = useState<Record<string, string>>({});
   const [template, setTemplate] = useState("");
@@ -232,14 +245,23 @@ export function FollowUpPipelines() {
   const closeDetail = () => { setDetailId(""); setDetailAttemptId(""); };
 
   const company = companies.find((c) => c.id === companyId) ?? companies[0] ?? null;
+  const companyNameRef = useRef<string | undefined>(undefined);
+  companyNameRef.current = company?.companyName;
 
-  const refresh = useCallback(async () => {
-    const data = await listPipelines();
+  const refresh = useCallback(async (overrideCompany?: string) => {
+    const targetCompany = overrideCompany ?? companyNameRef.current;
+    const data = await listPipelines(targetCompany);
     setRows(data.pipelines);
     setAttempts(data.attempts ?? []);
     setMessages(data.messages);
     return data.pipelines;
   }, []);
+
+  useEffect(() => {
+    if (!template && messages.length > 0) {
+      setTemplate(messages[0].key);
+    }
+  }, [template, messages]);
 
   useEffect(() => {
     // Start from the last known company so the scan can begin straight away,
@@ -276,16 +298,35 @@ export function FollowUpPipelines() {
     })();
   }, [refresh]);
 
-  // Delivery reports arrive after the page loads, so keep the list fresh while it is open.
+  // Only poll while a send or WhatsApp delivery status is actively in flight,
+  // avoiding unnecessary 20s background traffic when pipelines are idle.
+  const hasPollableActivity = useMemo(
+    () =>
+      rows.some((r) => r.status === "sending") ||
+      attempts.some(
+        (a) =>
+          a.status === "submitting" ||
+          (a.status === "accepted" && (!a.delivery_status || a.delivery_status === "sent"))
+      ),
+    [rows, attempts]
+  );
+  const pollInFlightRef = useRef(false);
   useEffect(() => {
+    if (!hasPollableActivity) return;
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") refresh().catch(() => undefined);
+      if (document.visibilityState !== "visible" || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      refresh().catch(() => undefined).finally(() => { pollInFlightRef.current = false; });
     }, 20_000);
     return () => window.clearInterval(timer);
-  }, [refresh]);
+  }, [refresh, hasPollableActivity]);
 
+  const scanAbortRef = useRef<AbortController | null>(null);
   const scan = useCallback(async () => {
     if (!company) return;
+    scanAbortRef.current?.abort();
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
     const current = ++scanId.current;
     setScanning(true);
     setScanError("");
@@ -304,17 +345,19 @@ export function FollowUpPipelines() {
         companyName: company.companyName,
         financialYear: company.financialYear,
         analysePath: FOLLOWUPS_ANALYSE,
+        signal: controller.signal,
         onProgress: setScanLine,
         onScanInfo: setScanInfo,
       });
-      if (current !== scanId.current) return;
+      if (current !== scanId.current || controller.signal.aborted) return;
       setBalances(payload.balances);
       setDue(payload.tabs?.paymentFollowUps ?? []);
       setScannedAt(new Date());
       setSelected(new Set());
       setPage(1);
     } catch (error) {
-      if (current !== scanId.current) return;
+      if (current !== scanId.current || controller.signal.aborted) return;
+      if (error instanceof DOMException && error.name === "AbortError") return;
       setScanError(error instanceof Error ? error.message : "Could not read Tally.");
     } finally {
       if (current === scanId.current) { setScanning(false); setScanLine(""); }
@@ -328,39 +371,118 @@ export function FollowUpPipelines() {
     setEnrolling(null);
     setReview(null);
     setBillId("");
+    setDetailId("");
+    setDetailAttemptId("");
+    setMenuId("");
+    setOpened(new Set());
+    setExpandedAll(new Set());
+    setConfirmStop(false);
+    setHeldReasons([]);
+    setScanInfo(null);
+    if (company?.companyName) {
+      void refresh(company.companyName).catch(() => undefined);
+    }
     void scan();
-    return () => { scanId.current++; };
-  }, [scan]);
+    return () => { scanId.current++; scanAbortRef.current?.abort(); };
+  }, [scan, refresh, company?.companyName]);
+
+  // Pre-indexed lookup maps turn O(N*M) table render scans into O(1) lookups.
+  const openPipelineByCustomerInvoice = useMemo(() => {
+    const map = new Map<string, FollowupPipeline>();
+    for (const p of rows) {
+      if (!isOpen(p)) continue;
+      if (p.kind === "customer") {
+        for (const inv of p.invoices ?? []) {
+          const k = `${p.customer}\0${inv.invoice}`;
+          if (!map.has(k)) map.set(k, p);
+        }
+      } else {
+        const k = `${p.customer}\0${p.invoice}`;
+        if (!map.has(k)) map.set(k, p);
+      }
+    }
+    return map;
+  }, [rows]);
+
+  const openCustomerPipelineByName = useMemo(() => {
+    const map = new Map<string, FollowupPipeline>();
+    for (const p of rows) {
+      if (p.kind === "customer" && isOpen(p) && !map.has(p.customer)) map.set(p.customer, p);
+    }
+    return map;
+  }, [rows]);
+
+  const lastAttemptByPipelineId = useMemo(() => {
+    const map = new Map<string, FollowupAttempt>();
+    for (const a of attempts) {
+      if (!map.has(a.pipeline_id)) map.set(a.pipeline_id, a);
+    }
+    return map;
+  }, [attempts]);
+
+  const dueAgeByCustomerInvoice = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of due) {
+      if (!r.linkedInvoiceNumber) continue;
+      const k = `${r.partyLedgerName}\0${r.linkedInvoiceNumber}`;
+      const age = r.ageDays ?? 0;
+      const prev = map.get(k);
+      if (prev === undefined || age > prev) map.set(k, age);
+    }
+    return map;
+  }, [due]);
 
   const pipelineFor = useCallback(
-    (row: DueInvoice) => rows.find((p) => p.customer === row.partyLedgerName && isOpen(p) && (
-      p.kind === "customer" ? p.invoices?.some((i) => i.invoice === row.linkedInvoiceNumber) : p.invoice === row.linkedInvoiceNumber
-    )),
-    [rows]
+    (row: DueInvoice) => openPipelineByCustomerInvoice.get(`${row.partyLedgerName}\0${row.linkedInvoiceNumber ?? ""}`),
+    [openPipelineByCustomerInvoice]
   );
   // Newest first, so the first match is the latest reminder for that journey.
-  const lastAttempt = useCallback((pipelineId: string) => attempts.find((a) => a.pipeline_id === pipelineId), [attempts]);
+  const lastAttempt = useCallback((pipelineId: string) => lastAttemptByPipelineId.get(pipelineId), [lastAttemptByPipelineId]);
   const overdueDays = useCallback((pipe: FollowupPipeline) => {
-    const wanted = new Set(pipe.kind === "customer" ? (pipe.invoices ?? []).map((i) => i.invoice) : [pipe.invoice]);
-    const ages = due.filter((r) => r.partyLedgerName === pipe.customer && r.linkedInvoiceNumber && wanted.has(r.linkedInvoiceNumber)).map((r) => r.ageDays ?? 0);
-    return ages.length ? Math.max(...ages) : null;
-  }, [due]);
+    const invoices = pipe.kind === "customer" ? (pipe.invoices ?? []).map((i) => i.invoice) : [pipe.invoice];
+    let maxAge: number | null = null;
+    for (const inv of invoices) {
+      const age = dueAgeByCustomerInvoice.get(`${pipe.customer}\0${inv}`);
+      if (age !== undefined && (maxAge === null || age > maxAge)) maxAge = age;
+    }
+    return maxAge;
+  }, [dueAgeByCustomerInvoice]);
   const customerPipeline = useCallback(
-    (name: string) => rows.find((p) => p.kind === "customer" && p.customer === name && isOpen(p)),
-    [rows]
+    (name: string) => openCustomerPipelineByName.get(name),
+    [openCustomerPipelineByName]
   );
 
+  const deferredBalanceSearch = useDeferredValue(balanceSearch);
+  const balanceSearchIndex = useMemo(() => {
+    const index = new Map<string, string>();
+    for (const [name, balance] of Object.entries(balances)) {
+      const refs = balance.entries
+        .map((item) => [item.reference, item.number].filter(Boolean).join(" "))
+        .filter(Boolean)
+        .join(" ");
+      index.set(name, `${name} ${refs}`.toLowerCase());
+    }
+    return index;
+  }, [balances]);
+
   const matchingCustomers = useMemo(() => {
-    const query = balanceSearch.trim().toLowerCase();
-    return new Set(Object.entries(balances).filter(([name, balance]) => {
-      if (balanceFilter === "Review" && !balance.hold) return false;
-      if (balanceFilter === "Credits" && !balance.credits) return false;
-      if (balanceFilter && !["Review", "Credits"].includes(balanceFilter)
-        && !balance.entries.some(item => item.kind === balanceFilter)) return false;
-      return !query || name.toLowerCase().includes(query) ||
-        balance.entries.some(item => [item.reference, item.number].some(ref => ref?.toLowerCase().includes(query)));
-    }).map(([name]) => name));
-  }, [balances, balanceFilter, balanceSearch]);
+    const query = deferredBalanceSearch.trim().toLowerCase();
+    const matched = new Set<string>();
+    for (const [name, balance] of Object.entries(balances)) {
+      if (balanceFilter === "Review" && !balance.hold) continue;
+      if (balanceFilter === "Credits" && !balance.credits) continue;
+      if (
+        balanceFilter &&
+        !["Review", "Credits"].includes(balanceFilter) &&
+        !balance.entries.some((item) => item.kind === balanceFilter)
+      ) {
+        continue;
+      }
+      if (query && !(balanceSearchIndex.get(name) ?? "").includes(query)) continue;
+      matched.add(name);
+    }
+    return matched;
+  }, [balances, balanceFilter, deferredBalanceSearch, balanceSearchIndex]);
 
   const visibleDues = useMemo(() => {
     const filtered = due.filter(row => matchingCustomers.has(row.partyLedgerName) && (kind === "all" || kindOf(row) === kind));
@@ -382,7 +504,8 @@ export function FollowUpPipelines() {
       group.invoices.push(row);
       group.total += row.outstandingAmount;
       group.maxAge = Math.max(group.maxAge, row.ageDays ?? -1);
-      group.oldest = [group.oldest, row.linkedInvoiceDate ?? "9999"].sort()[0];
+      const invDate = row.linkedInvoiceDate ?? "9999";
+      if (invDate < group.oldest) group.oldest = invDate;
       group.phone ||= tenDigits(row.partyPhone);
       byName.set(row.partyLedgerName, group);
     }
@@ -391,7 +514,7 @@ export function FollowUpPipelines() {
       for (const name of matchingCustomers) {
         if (byName.has(name)) continue;
         const balance = balances[name];
-        if (!balanceSearch.trim() && balance.verified && !balance.entries.some(e => e.kind !== "Invoice")) continue;
+        if (!deferredBalanceSearch.trim() && balance?.verified && !balance.entries.some(e => e.kind !== "Invoice")) continue;
         byName.set(name, { name, phone: "", invoices: [], total: 0, maxAge: -1, oldest: "9999" });
       }
     }
@@ -401,7 +524,7 @@ export function FollowUpPipelines() {
     else if (sort === "customer") list.sort((a, b) => a.name.localeCompare(b.name));
     else list.sort((a, b) => Math.floor(b.maxAge / 30) - Math.floor(a.maxAge / 30) || b.total - a.total);
     return list;
-  }, [visibleDues, sort, kind, matchingCustomers, balances, balanceSearch]);
+  }, [visibleDues, sort, kind, matchingCustomers, balances, deferredBalanceSearch]);
   const byCustomer = tab === "dues" && view === "customer";
 
   const dueReminders = useMemo(() => rows.filter(isDue), [rows]);
@@ -415,8 +538,14 @@ export function FollowUpPipelines() {
   const pageGroups = byCustomer ? slice(groups) : [];
   const pagePipes = tab === "due" ? slice(dueReminders) : tab === "pipelines" ? slice(rows) : [];
   const pageIds = byCustomer
-    ? pageGroups.filter(group => group.invoices.length).map((group) => `c:${group.name}`)
-    : tab === "dues" ? pageDues.filter((row) => row.linkedInvoiceNumber).map((row) => row.id) : pagePipes.map((row) => row.id);
+    ? pageGroups
+        .filter((group) => group.invoices.length && !balances[group.name]?.hold && !customerPipeline(group.name))
+        .map((group) => `c:${group.name}`)
+    : tab === "dues"
+      ? pageDues
+          .filter((row) => row.linkedInvoiceNumber && !balances[row.partyLedgerName]?.hold && !pipelineFor(row))
+          .map((row) => row.id)
+      : pagePipes.map((row) => row.id);
 
   const kpis = useMemo(() => {
     const confirmed = due.filter((row) => kindOf(row) !== "unclear");
@@ -449,8 +578,8 @@ export function FollowUpPipelines() {
   const say = (tone: "ok" | "warn" | "err", text: string) => setNotice({ tone, text });
 
   const openEnroll = (ids: string[], once: boolean) => {
-    const chosen = due.filter((row) => ids.includes(row.id) && !pipelineFor(row));
-    if (!chosen.length) return say("warn", "Those invoices are already in follow-ups.");
+    const chosen = due.filter((row) => ids.includes(row.id) && !pipelineFor(row) && !balances[row.partyLedgerName]?.hold);
+    if (!chosen.length) return say("warn", "No ready invoices selected — held or active invoices are skipped.");
     setPhones(Object.fromEntries(chosen.map((row) => [row.id, tenDigits(row.partyPhone)])));
     setTemplate((current) => current || messages[0]?.key || "");
     setEnrolling({ ids: chosen.map((row) => row.id), once });
@@ -459,8 +588,8 @@ export function FollowUpPipelines() {
 
   // One message per customer: ids are customer names, phones are keyed by name.
   const openEnrollCustomers = (names: string[], once: boolean) => {
-    const chosen = groups.filter((group) => names.includes(group.name) && !customerPipeline(group.name));
-    if (!chosen.length) return say("warn", "Those customers already have a reminder running.");
+    const chosen = groups.filter((group) => names.includes(group.name) && !customerPipeline(group.name) && !balances[group.name]?.hold);
+    if (!chosen.length) return say("warn", "No ready customers selected — held or active customers are skipped.");
     setPhones(Object.fromEntries(chosen.map((group) => [group.name, group.phone])));
     setTemplate((current) => current || messages[0]?.key || "");
     setEnrolling({ ids: chosen.map((group) => group.name), once, customers: true });
@@ -503,9 +632,22 @@ export function FollowUpPipelines() {
         })),
       });
       const problems = result.skipped.map((entry) => `${entry.invoice}: ${entry.reason}`).join(" · ");
-      say(result.skipped.length ? "warn" : "ok", `${result.created.length} reminder(s) started. Nothing is sent until you review and press Send.${problems ? ` Skipped: ${problems}` : ""}`);
-      if (result.created.length) { setEnrolling(null); setSelected(new Set()); changeTab("pipelines"); }
-      await refresh();
+      const fresh = await refresh();
+      const readyNow = fresh.filter((row) => result.created.includes(row.id) && row.status === "active" && isDue(row));
+      if (result.created.length) {
+        setEnrolling(null);
+        setSelected(new Set());
+        if (readyNow.length) {
+          setHeldReasons([]);
+          setReview({ ids: readyNow.map((row) => row.id), focus: readyNow[0].id, off: new Set() });
+          if (problems) say("warn", `Skipped: ${problems}`);
+        } else {
+          changeTab("pipelines");
+          say(result.skipped.length ? "warn" : "ok", `${result.created.length} reminder(s) scheduled.${problems ? ` Skipped: ${problems}` : ""}`);
+        }
+      } else if (problems) {
+        say("warn", `Skipped: ${problems}`);
+      }
     } catch (error) {
       setEnrollError(error instanceof Error ? error.message : "Could not start the reminders.");
     } finally {
@@ -569,22 +711,27 @@ export function FollowUpPipelines() {
   const sendReviewed = async () => {
     if (!review) return;
     const ids = review.ids.filter((id) => !review.off.has(id));
+    const rowById = new Map(rows.map((p) => [p.id, p]));
     setSending(true);
     let sent = 0;
     const failed: string[] = [];
     for (const id of ids) {
-      const row = rows.find((p) => p.id === id);
+      const row = rowById.get(id);
       if (!row) continue;
       try {
         const result = await act(row, "send");
         if (result.sent) sent += 1; else failed.push(row.customer + " · " + (result.note || "Nothing was sent."));
       } catch (error) { failed.push(row.customer + " · " + (error instanceof Error ? error.message : "Send failed.")); }
-      await refresh().catch(() => undefined);
     }
+    await refresh().catch(() => undefined);
     setSending(false);
-    setReview(null);
-    say(failed.length ? "warn" : "ok", `${sent} message(s) submitted to WhatsApp.${failed.length ? " " + failed.join(" / ") : ""}`);
-    changeTab("history");
+    if (sent > 0) {
+      setReview(null);
+      say(failed.length ? "warn" : "ok", `${sent} message(s) submitted to WhatsApp.${failed.length ? " " + failed.join(" / ") : ""}`);
+      changeTab("history");
+    } else {
+      say("err", `No messages were sent.${failed.length ? " " + failed.join(" / ") : ""}`);
+    }
   };
 
   const rowAction = async (row: FollowupPipeline, action: PipelineAction) => {
@@ -601,21 +748,40 @@ export function FollowUpPipelines() {
     }
   };
 
+  const dueById = useMemo(() => new Map(due.map((row) => [row.id, row])), [due]);
+  const groupByName = useMemo(() => new Map(groups.map((group) => [group.name, group])), [groups]);
+  const rowById = useMemo(() => new Map(rows.map((row) => [row.id, row])), [rows]);
+
   const selectedCount = selected.size;
-  const selPipes = rows.filter((row) => selected.has(row.id));
-  const selDues = due.filter((row) => selected.has(row.id));
-  const startable = selDues.filter((row) => !pipelineFor(row) && !balances[row.partyLedgerName]?.hold);
-  const noPhone = startable.filter((row) => !tenDigits(row.partyPhone)).length;
+  const selPipes = useMemo(() => (selectedCount ? rows.filter((row) => selected.has(row.id)) : []), [rows, selected, selectedCount]);
+  const selDues = useMemo(() => (selectedCount ? due.filter((row) => selected.has(row.id)) : []), [due, selected, selectedCount]);
+  const startable = useMemo(() => selDues.filter((row) => !pipelineFor(row) && !balances[row.partyLedgerName]?.hold), [selDues, pipelineFor, balances]);
+  const noPhone = useMemo(() => startable.filter((row) => !tenDigits(row.partyPhone)).length, [startable]);
   const tallyOk = !scanError;
   const messageFor = (key: string | undefined) => messages.find((m) => m.key === key)?.text;
-  const detail = rows.find((row) => row.id === detailId);
-  const focusRow = review ? rows.find((row) => row.id === review.focus) : undefined;
-  const billRow = due.find((row) => row.id === billId);
-  const drawerName = billRow?.partyLedgerName || balanceName;
-  const enrollRows = enrolling && !enrolling.customers ? due.filter((row) => enrolling.ids.includes(row.id)) : [];
-  const enrollGroups = enrolling?.customers ? groups.filter((group) => enrolling.ids.includes(group.name)) : [];
-  const selGroups = groups.filter((group) => selected.has(`c:${group.name}`));
-  const startableGroups = selGroups.filter((group) => group.invoices.length && !customerPipeline(group.name) && !balances[group.name]?.hold);
+  const detail = detailId ? rowById.get(detailId) : undefined;
+  const reviewCount = review ? review.ids.length - review.off.size : 0;
+  const focusRow = review ? rowById.get(review.focus) : undefined;
+  const billRow = billId ? dueById.get(billId) : undefined;
+  const lastDrawerCustomerRef = useRef("");
+  if (billRow?.partyLedgerName) lastDrawerCustomerRef.current = billRow.partyLedgerName;
+  else if (balanceName) lastDrawerCustomerRef.current = balanceName;
+  else if (!billId) lastDrawerCustomerRef.current = "";
+  const drawerName = billRow?.partyLedgerName || balanceName || (billId ? lastDrawerCustomerRef.current : "");
+  const enrollIdSet = useMemo(() => new Set(enrolling?.ids ?? []), [enrolling]);
+  const enrollRows = useMemo(
+    () => (enrolling && !enrolling.customers ? due.filter((row) => enrollIdSet.has(row.id)) : []),
+    [enrolling, due, enrollIdSet]
+  );
+  const enrollGroups = useMemo(
+    () => (enrolling?.customers ? groups.filter((group) => enrollIdSet.has(group.name)) : []),
+    [enrolling, groups, enrollIdSet]
+  );
+  const selGroups = useMemo(() => (selectedCount ? groups.filter((group) => selected.has(`c:${group.name}`)) : []), [groups, selected, selectedCount]);
+  const startableGroups = useMemo(
+    () => selGroups.filter((group) => group.invoices.length && !customerPipeline(group.name) && !balances[group.name]?.hold),
+    [selGroups, customerPipeline, balances]
+  );
 
   const heldSelection = byCustomer
     ? selGroups.filter(group => balances[group.name]?.hold).map(group => group.name)
@@ -644,19 +810,19 @@ export function FollowUpPipelines() {
         </>
       ) : (
         <>
-          <button className="bb pri" disabled={!selPipes.some(isDue)} onClick={() => void openReview(selPipes.filter(isDue).map((row) => row.id))}>Review &amp; send<small>{selPipes.filter(isDue).length}</small></button>
+          <button className="bb pri" disabled={Boolean(busy) || !selPipes.some(isDue)} onClick={() => void openReview(selPipes.filter(isDue).map((row) => row.id))}>Review &amp; send<small>{selPipes.filter(isDue).length}</small></button>
           <span className="bb-sep" />
-          <button className="bb" disabled={!selPipes.some((row) => isDue(row) || row.status === "paused")} onClick={() => void bulkAct("check")}>Check<small>{selPipes.filter((row) => isDue(row) || row.status === "paused").length}</small></button>
-          <button className="bb" disabled={!selPipes.some((row) => ["active", "review"].includes(row.status))} onClick={() => void bulkAct("pause")}>Pause<small>{selPipes.filter((row) => ["active", "review"].includes(row.status)).length}</small></button>
-          <button className="bb" disabled={!selPipes.some((row) => row.status === "paused")} onClick={() => void bulkAct("resume")}>Resume<small>{selPipes.filter((row) => row.status === "paused").length}</small></button>
+          <button className="bb" disabled={Boolean(busy) || !selPipes.some((row) => isDue(row) || row.status === "paused")} onClick={() => void bulkAct("check")}>Check<small>{selPipes.filter((row) => isDue(row) || row.status === "paused").length}</small></button>
+          <button className="bb" disabled={Boolean(busy) || !selPipes.some((row) => ["active", "review"].includes(row.status))} onClick={() => void bulkAct("pause")}>Pause<small>{selPipes.filter((row) => ["active", "review"].includes(row.status)).length}</small></button>
+          <button className="bb" disabled={Boolean(busy) || !selPipes.some((row) => row.status === "paused")} onClick={() => void bulkAct("resume")}>Resume<small>{selPipes.filter((row) => row.status === "paused").length}</small></button>
           {confirmStop ? (
             <>
               <span className="bb-sep" /><span style={{ fontSize: 12.5 }}>Stop {selPipes.filter((row) => LIVE.includes(row.status)).length} reminder(s)?</span>
-              <button className="bb dng" onClick={() => void bulkAct("stop")}>Confirm</button>
-              <button className="bb" onClick={() => setConfirmStop(false)}>Cancel</button>
+              <button className="bb dng" disabled={Boolean(busy)} onClick={() => void bulkAct("stop")}>Confirm</button>
+              <button className="bb" disabled={Boolean(busy)} onClick={() => setConfirmStop(false)}>Cancel</button>
             </>
           ) : (
-            <button className="bb dng" disabled={!selPipes.some((row) => LIVE.includes(row.status))} onClick={() => setConfirmStop(true)}>Stop reminders<small>{selPipes.filter((row) => LIVE.includes(row.status)).length}</small></button>
+            <button className="bb dng" disabled={Boolean(busy) || !selPipes.some((row) => LIVE.includes(row.status))} onClick={() => setConfirmStop(true)}>Stop reminders<small>{selPipes.filter((row) => LIVE.includes(row.status)).length}</small></button>
           )}
         </>
       )}
@@ -714,23 +880,6 @@ export function FollowUpPipelines() {
           <div className="tb-right">
             {enrolling ? (
               <button className="btn" onClick={() => setEnrolling(null)}>← Back to unpaid invoices</button>
-            ) : tab === "dues" ? (
-              <>
-                <select aria-label="Group invoices" value={view} onChange={(e) => { setView(e.target.value as "invoice" | "customer"); setSelected(new Set()); setPage(1); }}>
-                  <option value="customer">By customer</option>
-                  <option value="invoice">By invoice</option>
-                </select>
-                <select aria-label="Payment type" value={kind} onChange={(e) => { setKind(e.target.value as Kind); setSelected(new Set()); setPage(1); }}>
-                  <option value="all">All payment types</option>
-                  {(Object.keys(KIND_LABEL) as Array<keyof typeof KIND_LABEL>).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
-                </select>
-                <label className="sortlbl">Sort
-                  <select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
-                    <option value="priority">Priority</option><option value="most_overdue">Most overdue</option>
-                    <option value="highest">Highest outstanding</option><option value="oldest">Oldest invoice</option><option value="customer">Customer name</option>
-                  </select>
-                </label>
-              </>
             ) : null}
           </div>
           {bulkBar}
@@ -747,86 +896,121 @@ export function FollowUpPipelines() {
                 </>
               ) : (
                 <>
-              <h3>{enrollRows.length === 1 ? enrollRows[0].partyLedgerName : `${enrollRows.length} invoices`}</h3>
-              <p>{enrollRows.length === 1 ? `${enrollRows[0].linkedInvoiceNumber} · ${fmtDate(enrollRows[0].linkedInvoiceDate)} · Outstanding ${money(enrollRows[0].outstandingAmount)}` : `Outstanding ${money(enrollRows.reduce((sum, row) => sum + row.outstandingAmount, 0))}`}</p>
+                  <h3>{enrollRows.length === 1 ? enrollRows[0].partyLedgerName : `${enrollRows.length} invoices`}</h3>
+                  <p>{enrollRows.length === 1 ? `${enrollRows[0].linkedInvoiceNumber} · ${fmtDate(enrollRows[0].linkedInvoiceDate)} · Outstanding ${money(enrollRows[0].outstandingAmount)}` : `Outstanding ${money(enrollRows.reduce((sum, row) => sum + row.outstandingAmount, 0))}`}</p>
                 </>
               )}
             </div>
-            <div className="eb">
-              {enrollGroups.map((group) => (
-                <label className="f" key={group.name}>
-                  <span>{enrollGroups.length > 1 ? `${group.name} · ${group.invoices.length} invoice${group.invoices.length === 1 ? "" : "s"}` : "Customer’s WhatsApp number"}{group.phone ? " (on file)" : ""}</span>
-                  <input type="tel" inputMode="numeric" maxLength={10} placeholder="10-digit mobile number" value={phones[group.name] ?? ""}
-                    onChange={(e) => setPhones((current) => ({ ...current, [group.name]: e.target.value.replace(/D/g, "").slice(-10) }))} />
-                </label>
-              ))}
-              {enrollGroups[0] && (() => {
-                const first = enrollGroups[0];
-                const listed = first.invoices.map((row) => ({ invoice: row.linkedInvoiceNumber ?? "", invoice_date: row.linkedInvoiceDate, outstanding: row.outstandingAmount }));
-                const text = messageText(listed.length > 1 ? messageFor(SUMMARY_KEY) : messageFor(template), { customer: first.name, invoice: listed[0]?.invoice ?? "", invoice_date: listed[0]?.invoice_date ?? null, outstanding: first.total, invoices: listed }, company?.companyName ?? "");
-                return text ? <WhatsappBubble name={first.name} phone={phones[first.name] ?? ""} text={text} /> : null;
-              })()}
-              {enrollRows.map((row) => (
-                <label className="f" key={row.id}>
-                  <span>{enrollRows.length > 1 ? `${row.partyLedgerName} · ${row.linkedInvoiceNumber}` : "Customer’s WhatsApp number"}{tenDigits(row.partyPhone) ? " (on file)" : ""}</span>
-                  <input type="tel" inputMode="numeric" maxLength={10} placeholder="10-digit mobile number" value={phones[row.id] ?? ""}
-                    onChange={(e) => setPhones((current) => ({ ...current, [row.id]: e.target.value.replace(/\D/g, "").slice(-10) }))} />
-                </label>
-              ))}
-              {!enrolling.customers && <label className="f">
-                <span>WhatsApp message</span>
-                <select value={template} onChange={(e) => setTemplate(e.target.value)}>
-                  {messages.length === 0 && <option value="">No WhatsApp reminder message is configured yet</option>}
-                  {messages.map((m) => <option key={m.key} value={m.key}>{m.name}</option>)}
-                </select>
-              </label>}
-              {!enrolling.once && savedPlans.length > 0 && (
-                <label className="f">
-                  <span>Reminder plan</span>
-                  <select value={planId} onChange={(e) => setPlanId(e.target.value)}>
-                    <option value="">Standard schedule</option>
-                    {savedPlans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}</option>)}
-                  </select>
-                </label>
-              )}
-              {!enrolling.once && (
-                <ol style={{ margin: 0, paddingLeft: 18, fontSize: 12, lineHeight: 1.7, color: "#51483f" }}>
-                  {(chosenPlan?.stages ?? STANDARD_STAGES).map((stage) => (
-                    <li key={stage.name}>
-                      <b>{stage.name}</b>{" "}
-                      {stage.delay === 0 ? "starts right away" : `starts ${stage.delay} ${stage.unit} later`}
-                      {stage.limit === 1 ? ", one message" : `, every ${stage.every} ${stage.unit}, up to ${stage.limit} messages`}
-                    </li>
+            <div className="eb eb-split">
+              <div className="eb-form">
+                <div className={enrollGroups.length > 3 || enrollRows.length > 3 ? "eb-inputs scroll" : "eb-inputs"}>
+                  {enrollGroups.map((group) => (
+                    <label className="f" key={group.name}>
+                      <span>{enrollGroups.length > 1 ? `${group.name} · ${group.invoices.length} invoice${group.invoices.length === 1 ? "" : "s"}` : "Customer’s WhatsApp number"}{group.phone ? " (on file)" : ""}</span>
+                      <input type="tel" inputMode="numeric" maxLength={20} placeholder="10-digit mobile number" value={phones[group.name] ?? ""}
+                        onChange={(e) => setPhones((current) => ({ ...current, [group.name]: e.target.value.replace(/\D/g, "").slice(-10) }))} />
+                    </label>
                   ))}
-                </ol>
-              )}
-              {enrollError && <div className="alert err" style={{ margin: 0 }}>{enrollError}</div>}
-            </div>
-            <div className="ef">
-              <button className="btn lg primary" style={{ width: "100%" }} disabled={enrollBusy} onClick={() => void submitEnroll()}>
-                {enrollBusy ? <><span className="spin" />Verifying…</> : enrolling.once ? "Queue one message" : "Start reminders"}
-              </button>
-              <p className="enote">The outstanding balance is checked in Tally before this is created. Nothing is sent until you review it and press Send.</p>
+                  {enrollRows.map((row) => (
+                    <label className="f" key={row.id}>
+                      <span>{enrollRows.length > 1 ? `${row.partyLedgerName} · ${row.linkedInvoiceNumber}` : "Customer’s WhatsApp number"}{tenDigits(row.partyPhone) ? " (on file)" : ""}</span>
+                      <input type="tel" inputMode="numeric" maxLength={20} placeholder="10-digit mobile number" value={phones[row.id] ?? ""}
+                        onChange={(e) => setPhones((current) => ({ ...current, [row.id]: e.target.value.replace(/\D/g, "").slice(-10) }))} />
+                    </label>
+                  ))}
+                </div>
+                {!enrolling.customers && (
+                  <label className="f">
+                    <span>WhatsApp message</span>
+                    <select value={template} onChange={(e) => setTemplate(e.target.value)}>
+                      {messages.length === 0 && <option value="">No WhatsApp reminder message is configured yet</option>}
+                      {messages.map((m) => <option key={m.key} value={m.key}>{m.name}</option>)}
+                    </select>
+                  </label>
+                )}
+                {!enrolling.once && savedPlans.length > 0 && (
+                  <label className="f">
+                    <span>Reminder plan</span>
+                    <select value={planId} onChange={(e) => setPlanId(e.target.value)}>
+                      <option value="">Standard schedule</option>
+                      {savedPlans.map((plan) => <option key={plan.id} value={plan.id}>{plan.name}</option>)}
+                    </select>
+                  </label>
+                )}
+                {!enrolling.once && (
+                  <div className="eb-plan">
+                    <span className="eb-plan-title">Schedule</span>
+                    <ol>
+                      {(chosenPlan?.stages ?? STANDARD_STAGES).map((stage) => (
+                        <li key={stage.name}>
+                          <b>{stage.name}</b>{" "}
+                          {stage.delay === 0 ? "starts right away" : `starts ${stage.delay} ${stage.unit} later`}
+                          {stage.limit === 1 ? ", one message" : `, every ${stage.every} ${stage.unit}, up to ${stage.limit} messages`}
+                        </li>
+                      ))}
+                    </ol>
+                  </div>
+                )}
+                {enrollError && <div className="alert err" style={{ margin: 0 }}>{enrollError}</div>}
+                <div className="eb-actions">
+                  <button className="btn lg primary" style={{ width: "100%" }} disabled={enrollBusy} onClick={() => void submitEnroll()}>
+                    {enrollBusy ? <><span className="spin" />Verifying…</> : enrolling.once ? "Queue one message" : "Start reminders"}
+                  </button>
+                  <p className="enote">The outstanding balance is checked in Tally before this is created. Nothing is sent until you review it and press Send.</p>
+                </div>
+              </div>
+
+              <div className="eb-preview">
+                <div className="eb-preview-head">
+                  <span>WhatsApp preview</span>
+                  {(enrollGroups.length > 1 || enrollRows.length > 1) && <small>Showing first {enrolling.customers ? "customer" : "invoice"}</small>}
+                </div>
+                {enrollGroups[0] ? (() => {
+                  const first = enrollGroups[0];
+                  const listed = first.invoices.map((row) => ({ invoice: row.linkedInvoiceNumber ?? "", invoice_date: row.linkedInvoiceDate, outstanding: row.outstandingAmount }));
+                  const text = messageText(listed.length > 1 ? messageFor(SUMMARY_KEY) : messageFor(template), { customer: first.name, invoice: listed[0]?.invoice ?? "", invoice_date: listed[0]?.invoice_date ?? null, outstanding: first.total, invoices: listed }, company?.companyName ?? "");
+                  return text ? <WhatsappBubble name={first.name} phone={phones[first.name] ?? ""} text={text} /> : null;
+                })() : enrollRows[0] ? (() => {
+                  const first = enrollRows[0];
+                  const text = messageText(messageFor(template), { customer: first.partyLedgerName, invoice: first.linkedInvoiceNumber ?? "", invoice_date: first.linkedInvoiceDate, outstanding: first.outstandingAmount }, company?.companyName ?? "");
+                  return text ? <WhatsappBubble name={first.partyLedgerName} phone={phones[first.id] ?? ""} text={text} /> : null;
+                })() : null}
+              </div>
             </div>
           </div>
         ) : (
           <>
-            <p className="footnote">
-              {tab === "dues" && (byCustomer ? "Expand a customer to see overdue invoices. Credits and net balances cover the whole account. Customers without overdue invoices cannot be reminded." : "Open invoices read from Tally. Select invoices to start reminders in bulk.")}
-              {tab === "due" && "Reminders that are due now. Tally is checked before each one is sent."}
-              {tab === "pipelines" && "Every reminder journey, running or finished. Needs review means Tally shows a change to check before sending; Delivery uncertain means WhatsApp did not confirm the last send."}
-              {tab === "history" && "Every WhatsApp reminder, newest first."}
-            </p>
+            {tab !== "dues" && (
+              <p className="footnote">
+                {tab === "due" && "Reminders that are due now. Tally is checked before each one is sent."}
+                {tab === "pipelines" && "Every reminder journey, running or finished. Needs review means Tally shows a change to check before sending; Delivery uncertain means WhatsApp did not confirm the last send."}
+                {tab === "history" && "Every WhatsApp reminder, newest first."}
+              </p>
+            )}
             {tab === "dues" && (
               <div className="balance-tools">
                 <input type="search" aria-label="Search customer or voucher" placeholder="Search customer or voucher" value={balanceSearch}
                   onChange={e => { setBalanceSearch(e.target.value); setSelected(new Set()); setPage(1); }} />
+                <select aria-label="Group invoices" value={view} onChange={(e) => { setView(e.target.value as "invoice" | "customer"); setSelected(new Set()); setPage(1); }}>
+                  <option value="customer">By customer</option>
+                  <option value="invoice">By invoice</option>
+                </select>
                 <select aria-label="Balance type" value={balanceFilter} onChange={e => { setBalanceFilter(e.target.value); setSelected(new Set()); setPage(1); }}>
                   <option value="">All balances</option>
                   <option value="Credits">With available credits</option>
                   {["Advance", "Credit note", "On account", "Other credit", "Other debit", "Review"].map(kind =>
                     <option key={kind} value={kind}>{kind === "Review" ? "Needs review" : kind}</option>)}
                 </select>
+                <select aria-label="Payment type" value={kind} onChange={(e) => { setKind(e.target.value as Kind); setSelected(new Set()); setPage(1); }}>
+                  <option value="all">All payment types</option>
+                  {(Object.keys(KIND_LABEL) as Array<keyof typeof KIND_LABEL>).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+                </select>
+                <label className="sortlbl">Sort
+                  <select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value as Sort)}>
+                    <option value="priority">Priority</option><option value="most_overdue">Most overdue</option>
+                    <option value="highest">Highest outstanding</option><option value="oldest">Oldest invoice</option><option value="customer">Customer name</option>
+                  </select>
+                </label>
               </div>
             )}
             <div className="flat">
@@ -840,43 +1024,93 @@ export function FollowUpPipelines() {
                     const balance = balances[group.name];
                     const pipe = customerPipeline(group.name);
                     const hasInvoices = group.invoices.length > 0;
+                    const held = Boolean(balance?.hold);
+                    const canSelect = hasInvoices && !held && !pipe;
                     const open = opened.has(group.name);
+                    const showAll = expandedAll.has(group.name);
+                    const SUB_LIMIT = 10;
+                    const shownInvoices = showAll ? group.invoices : group.invoices.slice(0, SUB_LIMIT);
+                    const toggleGroup = () => {
+                      if (!hasInvoices) { setBalanceName(group.name); return; }
+                      setOpened((current) => {
+                        const next = new Set(current);
+                        if (open) next.delete(group.name); else next.add(group.name);
+                        return next;
+                      });
+                    };
+                    const netDiffers = Boolean(
+                      hasInvoices && balance.verified && balance.net !== null && Math.abs(balance.net - group.total) > 0.01,
+                    );
                     return (
                       <div key={group.name} className={`cg-group${open ? " open" : ""}`}>
-                        <div className="cg-row" role="row">
-                          <input type="checkbox" disabled={!hasInvoices} aria-label={`Select ${group.name}`} checked={selected.has(`c:${group.name}`)} onChange={(e) => toggle(`c:${group.name}`, e.target.checked)} />
+                        <div className="cg-row cg-clickable" role="row"
+                          onClick={(e) => { if ((e.target as HTMLElement).closest("input, button, a")) return; toggleGroup(); }}>
+                          <input type="checkbox" disabled={!canSelect}
+                            title={held ? "Resolve balance hold before starting reminders" : pipe ? "Reminder already running" : undefined}
+                            aria-label={`Select ${group.name}`} checked={selected.has(`c:${group.name}`)} onChange={(e) => toggle(`c:${group.name}`, e.target.checked)} />
                           {!hasInvoices ? (
                             <button className="cg-name" onClick={() => setBalanceName(group.name)}>
-                              <span><b>{group.name}</b><small>{balance.entries.length ? "Balance only" : "No open items"}</small></span>
+                              <span><b title={group.name}>{group.name}</b><small>{balance.entries.length ? "Balance only" : "No open items"}</small></span>
                             </button>
                           ) : <button className="cg-name" aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} invoices of ${group.name}`}
-                            onClick={() => setOpened((current) => { const next = new Set(current); if (open) next.delete(group.name); else next.add(group.name); return next; })}>
+                            onClick={toggleGroup}>
                             <svg className="chev" width="10" height="10" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 2l4 4-4 4" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" /></svg>
-                            <span><b title={group.name}>{group.name}</b>{!group.phone && <small>No contact on file</small>}</span>
+                            <span><b title={group.name}>{group.name}</b>{group.phone && <small>{group.phone}</small>}</span>
                           </button>}
                           <span className="r num">{group.invoices.length}</span>
-                          <span className="r num">{hasInvoices ? money(group.total) : "—"}
-                            <button className="balance-summary" onClick={() => setBalanceName(group.name)}>
-                              {balance.verified ? <>Credits {money(balance.credits)}<br />Net {signedMoney(balance.net)}</> : "Unverified balance"}
-                            </button>
+                          <span className="r num cg-amt-cell">
+                            <span className="cg-amt">{hasInvoices ? money(group.total) : "—"}</span>
+                            {!balance.verified ? (
+                              <button className="balance-summary warn" onClick={() => setBalanceName(group.name)}>Balance unverified</button>
+                            ) : balance.credits > 0 ? (
+                              <button className="balance-summary warn" onClick={() => setBalanceName(group.name)}>− {money(balance.credits)} unallocated</button>
+                            ) : held ? (
+                              <button className="balance-summary warn" onClick={() => setBalanceName(group.name)}>
+                                {balance.net !== null && balance.net <= 0 ? "Nothing due" : "Needs Tally check"}
+                              </button>
+                            ) : netDiffers ? (
+                              <button className="balance-summary muted" onClick={() => setBalanceName(group.name)}>Net {signedMoney(balance.net)}</button>
+                            ) : null}
                           </span>
-                          <span>{!hasInvoices ? "—" : group.maxAge > 0 ? <span className={group.maxAge > 30 ? "age-bad" : "age-warn"}>{group.maxAge} days</span> : "Due today"}{group.oldest !== "9999" && <small className="csub">oldest invoice {fmtDate(group.oldest)}</small>}</span>
-                          <span>{!hasInvoices || balance.hold
-                            ? <button className="btn" onClick={() => group.invoices.length === 1 ? setBillId(group.invoices[0].id) : setBalanceName(group.name)}>Review balance</button>
+                          <span>{!hasInvoices ? "—" : group.maxAge > 0 ? <span className={group.maxAge > 30 ? "age-bad" : "age-warn"}>{group.maxAge} days</span> : "Due today"}{group.oldest !== "9999" && <small className="csub">{fmtDate(group.oldest)}</small>}</span>
+                          <span>{!hasInvoices || held
+                            ? <button className="btn btn-hold" onClick={() => group.invoices.length === 1 ? setBillId(group.invoices[0].id) : setBalanceName(group.name)}>Review balance</button>
                             : pipe
                             ? <span className="pill pill-stone">{STATUS_LABEL[pipe.status]}</span>
                             : <button className="btn" onClick={() => openEnrollCustomers([group.name], false)}>Remind customer</button>}</span>
                         </div>
                         {open && (
-                          <div className="cg-sub">
-                            {group.invoices.map((row) => (
-                              <button key={row.id} className="cg-inv" onClick={() => setBillId(row.id)}>
-                                <span className="cg-invno">{row.linkedInvoiceNumber}<small>{fmtDate(row.linkedInvoiceDate)}</small></span>
-                                <span className="r num">{money(row.outstandingAmount)}</span>
-                                <span>{ageCell(row)}</span>
-                                {(row.amountReceived ?? 0) > 0.005 && <span className="pill pill-amber">Part settled</span>}
-                              </button>
-                            ))}
+                          <div className={`cg-sub${showAll ? " cg-sub-scroll" : ""}`}>
+                            {shownInvoices.map((row) => {
+                              const invKind = kindOf(row);
+                              const invPipe = pipelineFor(row);
+                              return (
+                                <button key={row.id} className="cg-inv" onClick={() => setBillId(row.id)}>
+                                  <span className="cg-invno">{row.linkedInvoiceNumber}<small>{fmtDate(row.linkedInvoiceDate)}</small></span>
+                                  <span className="r num">{money(row.outstandingAmount)}</span>
+                                  <span>{ageCell(row)}</span>
+                                  <span className="cg-inv-tags">
+                                    {invKind !== "regular" && (
+                                      <span className={`pill ${invKind === "unclear" ? "pill-amber" : "pill-stone"}`}>{KIND_LABEL[invKind]}</span>
+                                    )}
+                                    {(row.amountReceived ?? 0) > 0.005 && <span className="pill pill-amber">Part settled</span>}
+                                    {invPipe && <span className="pill pill-green">{STATUS_LABEL[invPipe.status]}</span>}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                            {group.invoices.length > SUB_LIMIT && (
+                              <div className="cg-sub-more">
+                                <span>Showing {shownInvoices.length} of {group.invoices.length} invoices</span>
+                                <button type="button" className="lnk" onClick={() => setExpandedAll((current) => {
+                                  const next = new Set(current);
+                                  if (showAll) next.delete(group.name); else next.add(group.name);
+                                  return next;
+                                })}>
+                                  {showAll ? "Show fewer" : `Show all ${group.invoices.length} invoices`}
+                                </button>
+                              </div>
+                            )}
                           </div>
                         )}
                       </div>
@@ -888,27 +1122,38 @@ export function FollowUpPipelines() {
                 <table className="gt">
                   <thead><tr>
                     <th style={{ width: 36 }}><input type="checkbox" aria-label="Select all on this page" checked={pageIds.length > 0 && pageIds.every((id) => selected.has(id))} onChange={(e) => togglePage(e.target.checked)} /></th>
-                    <th>Customer</th><th style={{ width: "20%" }}>Invoice</th><th className="r" style={{ width: 140 }}>Outstanding</th>
-                    <th style={{ width: 170 }}>Payment terms</th><th style={{ width: "15%" }}>Payment age</th><th style={{ width: 150 }}>Reminders</th>
+                    <th>Customer</th><th style={{ width: "20%" }}>Invoice</th><th className="r" style={{ width: 155 }}>Outstanding</th>
+                    <th style={{ width: 155 }}>Payment terms</th><th style={{ width: "14%" }}>Payment age</th><th style={{ width: 150 }}>Reminders</th>
                   </tr></thead>
                   <tbody>
                     {pageDues.map((row) => {
+                      const bal = balances[row.partyLedgerName];
+                      const held = Boolean(bal?.hold);
                       const pipe = pipelineFor(row);
                       const phone = tenDigits(row.partyPhone);
+                      const canSelect = Boolean(row.linkedInvoiceNumber && !held && !pipe);
                       return (
-                        <tr key={row.id}>
-                          <td><input type="checkbox" aria-label={`Select ${row.linkedInvoiceNumber}`} disabled={!row.linkedInvoiceNumber} checked={selected.has(row.id)} onChange={(e) => toggle(row.id, e.target.checked)} /></td>
-                          <td><span className="cname" title={row.partyLedgerName}>{row.partyLedgerName}</span>{!phone && <span className="csub">No contact on file</span>}</td>
+                        <tr key={row.id} className="clickable-row"
+                          onClick={(e) => { if ((e.target as HTMLElement).closest("input, button, a")) return; if (row.linkedInvoiceNumber) setBillId(row.id); else setBalanceName(row.partyLedgerName); }}>
+                          <td><input type="checkbox" aria-label={`Select ${row.linkedInvoiceNumber}`} disabled={!canSelect}
+                            title={held ? "Resolve balance hold before starting reminders" : pipe ? "Reminder already running" : undefined}
+                            checked={selected.has(row.id)} onChange={(e) => toggle(row.id, e.target.checked)} /></td>
+                          <td><span className="cname" title={row.partyLedgerName}>{row.partyLedgerName}</span>{phone && <span className="csub">{phone}</span>}</td>
                           <td>{row.linkedInvoiceNumber ? <button className="lnk" style={{ textDecoration: "none" }} onClick={() => setBillId(row.id)}>{row.linkedInvoiceNumber}</button> : "—"}<span className="csub">{fmtDate(row.linkedInvoiceDate)}</span></td>
-                          <td className="r num">{money(row.outstandingAmount)}
-                            <button className="balance-summary" onClick={() => setBalanceName(row.partyLedgerName)}>
-                              {balances[row.partyLedgerName]?.verified ? <>Customer credits<br />{money(balances[row.partyLedgerName].credits)}</> : "Unverified balance"}
-                            </button>
+                          <td className="r num">
+                            <span>{money(row.outstandingAmount)}</span>
+                            {bal && !bal.verified ? (
+                              <span className="balance-summary warn">Balance unverified</span>
+                            ) : bal && bal.credits > 0 ? (
+                              <span className="balance-summary warn">− {money(bal.credits)} unallocated</span>
+                            ) : held ? (
+                              <span className="balance-summary warn">{bal?.net !== null && bal?.net !== undefined && bal.net <= 0 ? "Nothing due" : "Needs Tally check"}</span>
+                            ) : null}
                           </td>
                           <td title={kindOf(row) === "unclear" ? "The invoice narration does not say the payment terms." : undefined}>{KIND_LABEL[kindOf(row)]}</td>
                           <td>{ageCell(row)}</td>
-                          <td>{balances[row.partyLedgerName]?.hold
-                            ? <button className="btn" onClick={() => setBillId(row.id)}>Review balance</button>
+                          <td>{held
+                            ? <button className="btn btn-hold" onClick={() => setBillId(row.id)}>Review balance</button>
                             : pipe
                             ? <span className="pill pill-stone">{STATUS_LABEL[pipe.status]}</span>
                             : <button className="btn" disabled={!row.linkedInvoiceNumber} onClick={() => openEnroll([row.id], false)}>Start reminders</button>}</td>
@@ -1006,60 +1251,88 @@ export function FollowUpPipelines() {
         )}
       </div>
 
-      {drawerName && balances[drawerName] && (
-        <FollowUpDrawer key={billRow?.id ?? drawerName}
-          name={drawerName} balance={balances[drawerName]} checked={scannedAt}
-          busy={scanning} error={scanError} refresh={scan}
-          close={() => { setBalanceName(""); setBillId(""); }}
-          invoice={billRow ? {
-            reference: billRow.linkedInvoiceNumber ?? "Invoice", date: billRow.linkedInvoiceDate,
-            outstanding: billRow.outstandingAmount, dueDate: billRow.dueDate, age: billRow.ageDays,
-            terms: KIND_LABEL[kindOf(billRow)], narration: billRow.narration,
-            phone: tenDigits(billRow.partyPhone) ? maskPhone(`91${tenDigits(billRow.partyPhone)}`) : "No number on file",
-            email: billRow.partyEmail, tracking: pipelineFor(billRow) ? STATUS_LABEL[pipelineFor(billRow)!.status] : "Not started",
-          } : undefined}
-          start={billRow && !pipelineFor(billRow) && billRow.linkedInvoiceNumber
-            ? () => { setBillId(""); openEnroll([billRow.id], false); } : undefined}
-        />
-      )}
+      {drawerName && balances[drawerName] && (() => {
+        const drawerGroup = !billRow ? groupByName.get(drawerName) : undefined;
+        return (
+          <FollowUpDrawer key={billRow?.id ?? drawerName}
+            name={drawerName} balance={balances[drawerName]} checked={scannedAt}
+            busy={scanning} error={scanError} refresh={scan}
+            close={() => { setBalanceName(""); setBillId(""); }}
+            invoice={billRow ? {
+              reference: billRow.linkedInvoiceNumber ?? "Invoice", date: billRow.linkedInvoiceDate,
+              outstanding: billRow.outstandingAmount, dueDate: billRow.dueDate, age: billRow.ageDays,
+              terms: KIND_LABEL[kindOf(billRow)], narration: billRow.narration,
+              phone: tenDigits(billRow.partyPhone) ? maskPhone(`91${tenDigits(billRow.partyPhone)}`) : "No number on file",
+              email: billRow.partyEmail, tracking: pipelineFor(billRow) ? STATUS_LABEL[pipelineFor(billRow)!.status] : "Not started",
+            } : undefined}
+            start={
+              billRow
+                ? (!pipelineFor(billRow) && billRow.linkedInvoiceNumber
+                    ? () => { setBillId(""); openEnroll([billRow.id], false); }
+                    : undefined)
+                : (drawerGroup && drawerGroup.invoices.length > 0 && !customerPipeline(drawerName)
+                    ? () => { setBalanceName(""); openEnrollCustomers([drawerName], false); }
+                    : undefined)
+            }
+            startLabel={billRow ? "Start reminders" : "Remind customer"}
+          />
+        );
+      })()}
 
       {review && focusRow && (
         <>
           <div className="scrim" onClick={() => !sending && setReview(null)} />
           <aside className="panel" role="dialog" aria-label="Review and send">
             <div className="panel-h">
-              <div>{heldReasons.length > 0 && <p role="status">Held for review · {heldReasons.join(" / ")}</p>}<h2>Review &amp; send</h2><p>{review.ids.length} reminder{review.ids.length === 1 ? "" : "s"} ready to send · checked in Tally just now</p></div>
+              <div>
+                <h2>Review WhatsApp reminders</h2>
+                <p role="status">{reviewCount} of {review.ids.length} selected · Checked in Tally</p>
+              </div>
               <button className="icon-btn" aria-label="Close" disabled={sending} onClick={() => setReview(null)}>×</button>
             </div>
             <div className="panel-b">
+              {heldReasons.length > 0 && <details className="review-held">
+                <summary>{heldReasons.length} on hold · Excluded from sending</summary>
+                {heldReasons.map((reason, i) => <p key={i}>{reason}</p>)}
+              </details>}
+              {review.ids.length > 1 && <p className="review-caption">Select a checked name to preview. Untick to skip.</p>}
               {review.ids.length > 1 && (
-                <div style={{ border: "1px solid #e0d9d0", borderRadius: 10, marginBottom: 14, overflow: "hidden" }}>
+                <div className="review-list">
                   {review.ids.map((id) => {
                     const row = rows.find((p) => p.id === id);
                     if (!row) return null;
                     return (
-                      <div key={id} style={{ display: "flex", alignItems: "center", gap: 8, padding: "9px 12px", borderBottom: "1px solid #eee8e0", fontSize: 12, background: id === review.focus ? "#f1f7f2" : "#fff" }}>
-                        <input type="checkbox" checked={!review.off.has(id)} onChange={(e) => setReview((current) => {
-                          if (!current) return current;
-                          const off = new Set(current.off);
-                          if (e.target.checked) off.delete(id); else off.add(id);
-                          return { ...current, off };
-                        })} />
-                        <button style={{ all: "unset", cursor: "pointer", flex: 1, minWidth: 0 }} onClick={() => setReview({ ...review, focus: id })}>
-                          <b style={{ display: "block" }}>{row.customer}</b><span className="muted">{row.kind === "customer" ? row.invoice : row.invoice} · {money(row.outstanding)}</span>
+                      <div key={id} className={id === review.focus && !review.off.has(id) ? "previewing" : ""}>
+                        <input type="checkbox" disabled={sending} aria-label={`Include ${row.customer} · ${row.invoice}`} checked={!review.off.has(id)} onChange={(e) => {
+                          const include = e.currentTarget.checked;
+                          setReview((current) => {
+                            if (!current) return current;
+                            const off = new Set(current.off);
+                            if (include) off.delete(id); else off.add(id);
+                            const focus = include ? id : off.has(current.focus)
+                              ? current.ids.find(key => !off.has(key)) ?? id
+                              : current.focus;
+                            return { ...current, off, focus };
+                          });
+                        }} />
+                        <button disabled={review.off.has(id) || sending} aria-pressed={id === review.focus && !review.off.has(id)}
+                          onClick={() => setReview({ ...review, focus: id })}>
+                          <b style={{ display: "block" }}>{row.customer}</b><span className="muted">{row.invoice} · {money(row.outstanding)}</span>
                         </button>
                       </div>
                     );
                   })}
                 </div>
               )}
-              <p style={{ fontSize: 12, color: "#756b60", margin: "0 0 12px" }}>To {maskPhone(focusRow.recipient)}. This is exactly what the customer will receive.</p>
-              <WhatsappBubble name={focusRow.customer} phone={focusRow.recipient} text={messageText(messageFor(templateKeyFor(focusRow, focusRow.stages[focusRow.stage_index]?.template)), focusRow, focusRow.company_name) || "No message template is configured."} />
+              {reviewCount > 0 ? <>
+                <p className="review-caption">Message preview · {money(focusRow.outstanding)}</p>
+                <WhatsappBubble name={focusRow.customer} phone={focusRow.recipient} text={messageText(messageFor(templateKeyFor(focusRow, focusRow.stages[focusRow.stage_index]?.template)), focusRow, focusRow.company_name) || "No message template is configured."} />
+              </> : <p className="review-caption">Select a reminder to preview it.</p>}
             </div>
             <div className="panel-f">
               <button className="btn" disabled={sending} onClick={() => setReview(null)}>Cancel</button>
-              <button className="btn primary" disabled={sending || review.ids.every((id) => review.off.has(id))} onClick={() => void sendReviewed()}>
-                {sending ? <><span className="spin" />Sending…</> : `Send ${review.ids.filter((id) => !review.off.has(id)).length} WhatsApp message${review.ids.filter((id) => !review.off.has(id)).length === 1 ? "" : "s"}`}
+              <button className="btn primary" disabled={sending || !reviewCount} onClick={() => void sendReviewed()}>
+                {sending ? <><span className="spin" />Sending…</> : `Send ${reviewCount} WhatsApp message${reviewCount === 1 ? "" : "s"}`}
               </button>
             </div>
           </aside>

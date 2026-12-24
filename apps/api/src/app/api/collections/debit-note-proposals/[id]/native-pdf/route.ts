@@ -26,11 +26,14 @@ export function OPTIONS(request: Request) {
   return optionsWithCors(request);
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
   try {
     const user = await requireRequestUser(request);
     if (!user) return jsonWithCors(request, { error: "Unauthorized" }, { status: 401 });
     const { id } = await context.params;
+    if (!UUID_PATTERN.test(id)) return jsonWithCors(request, { error: "Invalid debit note proposal ID." }, { status: 400 });
     const supabase = createSupabaseAdminClient();
     const { data, error } = await supabase
       .from("debit_note_proposals")
@@ -54,7 +57,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     if (!url) return jsonWithCors(request, { error: "The verified native Tally PDF could not be opened." }, { status: 404 });
 
     if (new URL(request.url).searchParams.get("download") === "1") {
-      const sourceResponse = await fetch(url);
+      const sourceResponse = await fetch(url, { signal: AbortSignal.timeout(12_000) });
       if (!sourceResponse.ok) {
         return jsonWithCors(request, { error: "The verified Tally PDF could not be downloaded." }, { status: 502 });
       }
@@ -80,6 +83,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const user = await requireRequestUser(request);
     if (!user) return jsonWithCors(request, { error: "Unauthorized" }, { status: 401 });
     const { id } = await context.params;
+    if (!UUID_PATTERN.test(id)) return jsonWithCors(request, { error: "Invalid debit note proposal ID." }, { status: 400 });
     const body = await request.json().catch(() => ({}));
     const requestedConnectionId = toNullableText(body.connectionId, 80);
     const supabase = createSupabaseAdminClient();

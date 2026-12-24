@@ -1,5 +1,6 @@
 import { resolveTallyTarget } from "@/lib/tally/browser-scope";
 import { createHash } from "node:crypto";
+import { businessDateText } from "@/lib/business-date";
 
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
 import { requireRequestUser } from "@/lib/api/request-auth";
@@ -40,11 +41,13 @@ type OpenBillRow = {
   narration?: string | null;
   receiptDate?: string | null;
   matchedReceiptAmount?: number | string | null;
+  invoiceEvidenceAmbiguous?: boolean;
   sourceSalesLedgerName?: string | null;
   status?: string | null;
 };
 
 type OpenBillBucket = {
+  settlementCheck?: { reason: string | null; suggestions: Array<{ reference: string; amount: number; date: string }> };
   ledgerName?: string | null;
   openBills?: OpenBillRow[];
 };
@@ -171,7 +174,7 @@ function dedupeDebitNoteProposals(proposals: DebitNoteProposalRow[]) {
 }
 
 function todayText() {
-  return new Date().toISOString().slice(0, 10);
+  return businessDateText();
 }
 
 function serializeTallyCandidate(params: {
@@ -432,6 +435,7 @@ function readTallyOpenBills(commandResult: Record<string, unknown> | null | unde
     const openBills = Array.isArray(bucket?.openBills) ? bucket.openBills : [];
     return openBills.map((bill) => ({
       ledgerName: toText(bill.ledgerName ?? bucket?.ledgerName ?? ledgerName, 500),
+      settlementCheck: bucket.settlementCheck,
       bill,
     }));
   });
@@ -590,7 +594,7 @@ function debitNoteRowFromSucceededCommand(command: TallyCommandRow, connection: 
     reason_code: nullableText(payload.reasonCode, 80) ?? "cash_discount_expired",
     narration: nullableText(payload.narration, 1000),
     gst_mode: nullableText(payload.gstMode, 80) ?? "finance_review",
-    debit_note_date: voucherDate ?? new Date().toISOString().slice(0, 10),
+    debit_note_date: voucherDate ?? businessDateText(),
     status: "created_in_tally",
     approval_by: command.owner_user_id,
     approved_at: command.created_at,
@@ -772,7 +776,9 @@ export async function GET(request: Request) {
       analysis: CashDiscountNarrationAnalysis;
     }> = [];
 
-    for (const { ledgerName, bill } of tallyOpenBills) {
+    const settlementReviews = new Map<string, { customer: string; references: string[]; reason: string;
+      suggestions: Array<{ reference: string; amount: number; date: string }> }>();
+    for (const { ledgerName, bill, settlementCheck } of tallyOpenBills) {
         const billKey = `${normalizeLedgerName(ledgerName)}|${normalizeLedgerName(bill.referenceName)}|${normalizeLedgerName(bill.voucherNumber)}`;
         if (seenBillKeys.has(billKey)) continue;
         seenBillKeys.add(billKey);
@@ -787,8 +793,15 @@ export async function GET(request: Request) {
           pendingAmount,
           receiptDate: bill.receiptDate,
           matchedReceiptAmount: toNumber(bill.matchedReceiptAmount, Number.NaN),
+          invoiceEvidenceAmbiguous: !settlementCheck || !!settlementCheck.reason || bill.invoiceEvidenceAmbiguous,
           today,
         });
+        if (analysis.deterministicStatus === "receipt_amount_unverified") {
+          const row = settlementReviews.get(ledgerName) ?? { customer: ledgerName, references: [] as string[],
+            reason: settlementCheck?.reason || analysis.deterministicReason, suggestions: settlementCheck?.suggestions ?? [] };
+          row.references.push(bill.referenceName || bill.voucherNumber || "Unknown reference");
+          settlementReviews.set(ledgerName, row);
+        }
         narrationReviewRows.push({
           reviewId: createHash("sha256").update(`${billKey}|${bill.narration ?? ""}|${originalAmount}|${pendingAmount}`).digest("hex").slice(0, 24),
           ledgerName,
@@ -947,6 +960,7 @@ export async function GET(request: Request) {
         debitNoteQueue: proposals,
       },
       narrationAnalysis: structuredNarrationAnalysis,
+      settlementReviews: [...settlementReviews.values()],
       notes: [
         "Cash-discount terms are read only from each invoice's Tally narration; saved company-wide rules are not used.",
         "AI verifies every invoice with narrated cash-discount terms. A debit note stays blocked unless the AI review agrees with the structured narration analysis.",

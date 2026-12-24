@@ -574,6 +574,7 @@ export async function POST(
         ledgerName: requestedLedgerNames[0],
         ledgerNames: requestedLedgerNames,
         companyName,
+        ...(rawPayload.queryPurpose === "cd_balances" ? { queryPurpose: "cd_balances" } : {}),
         scanId: toNullableText(rawPayload.scanId, 120),
       };
 

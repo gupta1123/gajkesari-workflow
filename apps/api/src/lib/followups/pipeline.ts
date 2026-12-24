@@ -17,7 +17,40 @@ export type OpenBill = {
   invoiceDate?: string;
   pendingAmount?: number;
   originalAmount?: number;
+  narration?: string | null;
 };
+
+function normRef(value: string | null | undefined) {
+  return String(value ?? "").trim().toLowerCase();
+}
+
+function normDate(value: string | null | undefined) {
+  return String(value ?? "").trim().slice(0, 10);
+}
+
+export function findReminderBucket(
+  byLedger: Record<string, ReminderBucket> | undefined,
+  customer: string
+): ReminderBucket | undefined {
+  if (!byLedger) return undefined;
+  if (byLedger[customer]) return byLedger[customer];
+  const target = customer.trim().toLowerCase().replace(/\s+/g, " ");
+  for (const [key, bucket] of Object.entries(byLedger)) {
+    if (key.trim().toLowerCase().replace(/\s+/g, " ") === target) return bucket;
+  }
+  return undefined;
+}
+
+export function findMatchingOpenBill(bills: OpenBill[], invoice: string, invoiceDate: string | null): OpenBill | null {
+  const targetRef = normRef(invoice);
+  const targetDate = normDate(invoiceDate);
+  const matches = bills.filter(
+    (b) =>
+      (normRef(b.referenceName) === targetRef || normRef(b.voucherNumber) === targetRef) &&
+      (!targetDate || normDate(b.invoiceDate) === targetDate)
+  );
+  return matches.length === 1 ? matches[0] : null;
+}
 
 export type VerificationOutcome = {
   status: "active" | "settled" | "review";
@@ -89,8 +122,12 @@ export function firstDueAt(stages: ReminderStage[], now = Date.now()) {
  * Only an open bill whose pending amount reached zero counts as settled.
  */
 export function verificationOutcome(bills: OpenBill[], invoice: string, invoiceDate: string | null): VerificationOutcome {
+  const targetRef = normRef(invoice);
+  const targetDate = normDate(invoiceDate);
   const matches = bills.filter(
-    (b) => (b.referenceName === invoice || b.voucherNumber === invoice) && (!invoiceDate || b.invoiceDate === invoiceDate)
+    (b) =>
+      (normRef(b.referenceName) === targetRef || normRef(b.voucherNumber) === targetRef) &&
+      (!targetDate || normDate(b.invoiceDate) === targetDate)
   );
   if (matches.length !== 1) {
     return {
@@ -141,8 +178,7 @@ export function customerOutcome(bills: OpenBill[], tracked: TrackedInvoice[]): C
   for (const item of tracked) {
     const result = verificationOutcome(bills, item.invoice, item.invoice_date);
     if (result.status === "active" && result.outstanding) {
-      const bill = bills.find(b => (b.referenceName === item.invoice || b.voucherNumber === item.invoice)
-        && (!item.invoice_date || item.invoice_date === b.invoiceDate))!;
+      const bill = findMatchingOpenBill(bills, item.invoice, item.invoice_date)!;
       if (seen.has(bill)) return { status: "review", outstanding: null, invoices: [], note: "Duplicate invoice. Review in Tally." };
       seen.add(bill);
       open.push({ ...item, outstanding: result.outstanding });

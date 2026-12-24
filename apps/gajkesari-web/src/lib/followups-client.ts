@@ -56,9 +56,10 @@ async function readJson<T>(response: Response): Promise<T> {
   return payload as T;
 }
 
-export async function listPipelines() {
+export async function listPipelines(companyName?: string | null) {
+  const qs = companyName ? `?companyName=${encodeURIComponent(companyName)}` : "";
   return readJson<{ pipelines: FollowupPipeline[]; attempts?: FollowupAttempt[]; messages: ReminderMessage[] }>(
-    await apiFetch("/api/collections/follow-ups/pipelines", { cache: "no-store" })
+    await apiFetch(`/api/collections/follow-ups/pipelines${qs}`, { cache: "no-store" })
   );
 }
 

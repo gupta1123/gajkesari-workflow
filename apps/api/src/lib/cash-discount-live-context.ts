@@ -4,7 +4,7 @@
 // the one this browser is bound to.
 import { readCompleteHistory } from "@/lib/collections-history";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { browserOwnsConnection } from "@/lib/tally/browser-scope";
+import { resolveCollectionsTallyTarget } from "@/lib/tally/browser-scope";
 
 export function normalizeCompanyName(value: string | null | undefined) {
   return String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -21,40 +21,46 @@ export async function loadLiveAnalysisContext(request: Request, userId: string, 
   followUps: boolean;
 }): Promise<LiveAnalysisContext> {
   const { connectionId, companyName, followUps } = params;
-  if (!await browserOwnsConnection(request, userId, connectionId)) {
-    return { ok: false, status: 403, error: "Pair this browser with its local connector first." };
-  }
   const supabase = createSupabaseAdminClient();
-  const proposals = supabase.from("debit_note_proposals").select("*")
-    .eq("owner_user_id", userId)
-    .eq("company_name", companyName).eq("status", "created_in_tally")
-    .order("created_at", { ascending: false }).order("id", { ascending: false });
   const databaseStartedAt = performance.now();
-  const [{ data: connection, error: connectionError }, { data: proposalRows, error: proposalError }] = await Promise.all([
-    supabase
-      .from("tally_connections")
-      .select("id, owner_user_id, status, last_company_name, last_heartbeat_at, last_tally_reachable, last_company_loaded")
-      .eq("id", connectionId)
-      .eq("owner_user_id", userId)
-      .is("revoked_at", null)
-      .maybeSingle(),
-    // Follow-up access must not expose debit-note history.
-    followUps ? Promise.resolve({ data: [], error: null }) : readCompleteHistory((from, to) => proposals.range(from, to)).then((data) => ({ data, error: null })),
-  ]);
-  const databaseMs = performance.now() - databaseStartedAt;
-  if (connectionError) throw connectionError;
-  if (proposalError) throw proposalError;
-  if (!connection) return { ok: false, status: 404, error: "Tally connection not found." };
-  if (
-    connection.last_tally_reachable !== true ||
-    connection.last_company_loaded !== true ||
-    normalizeCompanyName(connection.last_company_name) !== normalizeCompanyName(companyName)
-  ) {
-    return {
-      ok: false,
-      status: 409,
-      error: `Tally is currently open to ${connection.last_company_name || "another company"}. Refresh the connection before calculating Cash Discounts.`,
-    };
+
+  let target;
+  try {
+    target = await resolveCollectionsTallyTarget(request, userId, connectionId, companyName, {
+      requireOnline: true,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Could not verify the Tally connection.";
+    if (/pair this browser/i.test(msg)) {
+      return { ok: false, status: 403, error: "Pair this browser with its local connector first." };
+    }
+    if (/not found/i.test(msg)) {
+      return { ok: false, status: 404, error: "Tally connection not found." };
+    }
+    return { ok: false, status: 409, error: msg };
   }
-  return { ok: true, proposalRows: proposalRows ?? [], connectionStatus: connection.status ?? null, lastHeartbeatAt: connection.last_heartbeat_at ?? null, databaseMs };
+
+  let proposalRows: unknown[] = [];
+  if (!followUps) {
+    let proposals = supabase.from("debit_note_proposals").select("*")
+      .eq("owner_user_id", userId)
+      .eq("company_name", companyName)
+      .eq("status", "created_in_tally");
+    if (target.companyDatasetId) {
+      proposals = proposals.eq("company_dataset_id", target.companyDatasetId);
+    }
+    if (params.financialYear && /^\d{4}-\d{2,4}$/.test(params.financialYear)) {
+      proposals = proposals.or(`financial_year.is.null,financial_year.eq.${params.financialYear}`);
+    }
+    proposals = proposals.order("created_at", { ascending: false }).order("id", { ascending: false });
+    proposalRows = await readCompleteHistory((from, to) => proposals.range(from, to));
+  }
+  const databaseMs = performance.now() - databaseStartedAt;
+  return {
+    ok: true,
+    proposalRows,
+    connectionStatus: target.status ?? "company_loaded",
+    lastHeartbeatAt: target.lastHeartbeatAt ?? null,
+    databaseMs,
+  };
 }

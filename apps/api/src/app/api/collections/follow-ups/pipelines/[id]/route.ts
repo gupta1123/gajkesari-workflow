@@ -1,12 +1,23 @@
 import { jsonWithCors, optionsWithCors } from "@/lib/api/cors";
 import { requireRequestUser } from "@/lib/api/request-auth";
 import { followupsEnabledFor } from "@/lib/followups/access";
-import { balanceHold, type ReminderBucket } from "@/lib/followups/pipeline";
+import {
+  advanceReminder,
+  balanceHold,
+  customerOutcome,
+  findReminderBucket,
+  verificationOutcome,
+  VERIFICATION_TTL_MS,
+  type ReminderBucket,
+  type ReminderStage,
+} from "@/lib/followups/pipeline";
 import { readReminderBills } from "@/lib/followups/live-read";
 import { reminderPreview, submitReminder, templateForRow, WhatsappRejectedError, type SummaryInvoice } from "@/lib/followups/messages";
-import { advanceReminder, customerOutcome, verificationOutcome, VERIFICATION_TTL_MS, type ReminderStage } from "@/lib/followups/pipeline";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
 import { browserDatasetIds, resolveTallyTarget } from "@/lib/tally/browser-scope";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const STALE_SENDING_MS = 60_000;
 
 export function OPTIONS(request: Request) {
   return optionsWithCors(request);
@@ -17,6 +28,7 @@ type Pipeline = {
   customer: string; invoice: string; invoice_date: string | null; recipient: string; outstanding: number | null;
   stages: ReminderStage[]; stage_index: number; stage_sent: number; status: string; revision: number;
   kind: "invoice" | "customer"; invoices: SummaryInvoice[] | null;
+  updated_at?: string | null;
 };
 
 const OPERATOR_STATUS: Record<string, { from: string[]; to: string }> = {
@@ -36,6 +48,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     if (!user) return jsonWithCors(request, { error: "Unauthorized" }, { status: 401 });
     if (!followupsEnabledFor(user.id)) return jsonWithCors(request, { error: "Not found." }, { status: 404 });
     const { id } = await context.params;
+    if (!UUID_PATTERN.test(id)) return jsonWithCors(request, { error: "Invalid reminder ID." }, { status: 400 });
     const body = await request.json().catch(() => ({}));
     const action = String(body.action ?? "");
     const connectionId = String(body.connectionId ?? "").trim();
@@ -51,15 +64,30 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       return jsonWithCors(request, { error: "This reminder changed. Refresh and try again." }, { status: 409 });
     }
 
+    const isStaleSending =
+      row.status === "sending" &&
+      Boolean(row.updated_at) &&
+      Date.now() - Date.parse(row.updated_at!) > STALE_SENDING_MS;
+
     const simple = OPERATOR_STATUS[action];
     if (simple) {
-      if (!simple.from.includes(row.status)) {
+      const canTransition = simple.from.includes(row.status) || (action === "stop" && isStaleSending);
+      if (!canTransition) {
         return jsonWithCors(request, { error: `A ${row.status} reminder cannot be ${action}d.` }, { status: 409 });
       }
-      const { error: updateError } = await db.from("invoice_followup_pipelines")
-        .update({ status: simple.to, revision: row.revision + 1, updated_at: new Date().toISOString() })
-        .eq("id", id).eq("owner_user_id", user.id).eq("revision", row.revision);
+      const { data: updatedRows, error: updateError } = await db.from("invoice_followup_pipelines")
+        .update({
+          status: simple.to,
+          revision: row.revision + 1,
+          updated_at: new Date().toISOString(),
+          ...(isStaleSending ? { note: "Recovered from an interrupted send and stopped by operator." } : {}),
+        })
+        .eq("id", id).eq("owner_user_id", user.id).eq("revision", row.revision)
+        .select("id");
       if (updateError) throw updateError;
+      if (!updatedRows?.length) {
+        return jsonWithCors(request, { error: "This reminder changed. Refresh and try again." }, { status: 409 });
+      }
       return jsonWithCors(request, { ok: true, status: simple.to });
     }
 
@@ -67,8 +95,36 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       return jsonWithCors(request, { error: "Unknown action." }, { status: 400 });
     }
     if (!connectionId) return jsonWithCors(request, { error: "Select a connected Tally company first." }, { status: 400 });
+    if (action === "check" && isStaleSending) {
+      // Recover a pipeline wedged in "sending" (e.g. process crash mid-send) to "uncertain" so the operator can inspect before resending.
+      const { data: recovered, error: recoverErr } = await db.from("invoice_followup_pipelines")
+        .update({
+          status: "uncertain",
+          note: "Previous send did not finish recording. Check WhatsApp delivery before resending.",
+          revision: row.revision + 1,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", id).eq("owner_user_id", user.id).eq("revision", row.revision)
+        .select("id");
+      if (recoverErr) throw recoverErr;
+      if (!recovered?.length) {
+        return jsonWithCors(request, { error: "This reminder changed. Refresh and try again." }, { status: 409 });
+      }
+      return jsonWithCors(request, {
+        ok: true,
+        status: "uncertain",
+        outstanding: row.outstanding,
+        note: "Previous send did not finish recording. Check WhatsApp delivery before resending.",
+        sent: false,
+      });
+    }
     if (action === "check" ? !["active", "review", "uncertain"].includes(row.status) : row.status !== "active") {
       return jsonWithCors(request, { error: `A ${row.status} reminder cannot be ${action === "send" ? "sent" : "checked"}.` }, { status: 409 });
+    }
+
+    const stage = row.stages?.[row.stage_index];
+    if (action === "send" && !stage) {
+      return jsonWithCors(request, { error: "This reminder has no remaining stage to send." }, { status: 409 });
     }
 
     // Live read first. The target must be the very company dataset the row was created for.
@@ -82,9 +138,10 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       row.customer
     );
     const byLedger = (read.byLedger ?? {}) as Record<string, ReminderBucket>;
-    const openBills = byLedger[row.customer]?.openBills ?? [];
+    const bucket = findReminderBucket(byLedger, row.customer);
+    const openBills = bucket?.openBills ?? [];
     // A customer reminder re-reads every invoice it lists; paid ones drop out.
-    const hold = balanceHold(byLedger[row.customer]);
+    const hold = balanceHold(bucket);
     const outcome = hold
       ? { status: "review", outstanding: null, note: hold, invoices: null }
       : row.kind === "customer"
@@ -92,7 +149,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       : { ...verificationOutcome(openBills, row.invoice, row.invoice_date), invoices: null as SummaryInvoice[] | null };
     const now = Date.now();
 
-    const { error: verifyError } = await db.from("invoice_followup_pipelines").update({
+    const { data: verifiedRows, error: verifyError } = await db.from("invoice_followup_pipelines").update({
       status: outcome.status,
       outstanding: outcome.outstanding,
       ...(row.kind === "customer" && outcome.invoices?.length
@@ -105,14 +162,16 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       verification_expires_at: outcome.status === "active" ? new Date(now + VERIFICATION_TTL_MS).toISOString() : null,
       revision: row.revision + 1,
       updated_at: new Date(now).toISOString(),
-    }).eq("id", id).eq("owner_user_id", user.id).eq("revision", row.revision);
+    }).eq("id", id).eq("owner_user_id", user.id).eq("revision", row.revision).select("id");
     if (verifyError) throw verifyError;
+    if (!verifiedRows?.length) {
+      return jsonWithCors(request, { error: "This reminder changed during verification. Refresh and try again." }, { status: 409 });
+    }
 
     if (action === "check" || outcome.status !== "active" || !outcome.outstanding) {
       return jsonWithCors(request, { ok: true, status: outcome.status, outstanding: outcome.outstanding, note: outcome.note, sent: false });
     }
 
-    const stage = row.stages[row.stage_index];
     const only = row.kind === "customer" && outcome.invoices?.length === 1 ? outcome.invoices[0] : null;
     const message = {
       customer: row.customer, company_name: row.company_name,
@@ -120,7 +179,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       outstanding: outcome.outstanding,
       invoices: row.kind === "customer" ? outcome.invoices : null,
     };
-    const templateKey = templateForRow(message, stage.template);
+    const templateKey = templateForRow(message, stage!.template);
     reminderPreview(templateKey, message); // fails early if the template is no longer configured
 
     const { data: claim, error: claimError } = await db.rpc("followup_claim_send", {
@@ -134,7 +193,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const attemptId = String((claim as { attempt_id?: string })?.attempt_id ?? "");
 
     let status: "accepted" | "rejected" | "uncertain" = "accepted";
-    let provider = "";
+    let provider: string | null = null;
     let failure = "";
     try {
       provider = await submitReminder(templateKey, message, row.recipient);
@@ -145,7 +204,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     const next = status === "accepted" ? advanceReminder(row.stages, row.stage_index, row.stage_sent) : null;
     const { error: finishError } = await db.rpc("followup_finish_send", {
       p_id: id, p_attempt: attemptId, p_owner: user.id, p_status: status,
-      p_provider: provider || null, p_error: failure || null, p_next: next,
+      p_provider: provider, p_error: failure || null, p_next: next,
     });
     if (finishError) {
       console.error("followup_finish_send failed after provider call", { id, attemptId, status }, finishError);
@@ -153,7 +212,14 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     }
     return jsonWithCors(request, { ok: status === "accepted", sent: status === "accepted", status, error: failure || undefined }, { status: status === "accepted" ? 200 : 502 });
   } catch (error) {
+    const message = error instanceof Error ? error.message : "Internal server error";
+    if (/pair this browser/i.test(message)) {
+      return jsonWithCors(request, { error: message }, { status: 403 });
+    }
+    if (/offline|guid is missing|ambiguous|identity changed|could not be resolved/i.test(message)) {
+      return jsonWithCors(request, { error: message }, { status: 409 });
+    }
     console.error("POST /api/collections/follow-ups/pipelines/[id]", error);
-    return jsonWithCors(request, { error: error instanceof Error ? error.message : "Internal server error" }, { status: 500 });
+    return jsonWithCors(request, { error: message }, { status: 500 });
   }
 }

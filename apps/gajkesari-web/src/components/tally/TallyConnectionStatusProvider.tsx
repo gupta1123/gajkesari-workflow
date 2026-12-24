@@ -65,6 +65,7 @@ export function TallyConnectionStatusProvider({
     useState<GlobalTallyConnection | null>(null);
   const [loading, setLoading] = useState(true);
   const requestInFlight = useRef<Promise<void> | null>(null);
+  const lastFetchedAt = useRef(0);
 
   const refresh = useCallback(async () => {
     if (requestInFlight.current) return requestInFlight.current;
@@ -83,6 +84,7 @@ export function TallyConnectionStatusProvider({
       } catch {
         setConnection(null);
       } finally {
+        lastFetchedAt.current = Date.now();
         setLoading(false);
       }
     })();
@@ -106,10 +108,12 @@ export function TallyConnectionStatusProvider({
 
     const interval = window.setInterval(() => {
       if (document.visibilityState === "visible") void refresh();
-    }, 15_000);
+    }, 60_000);
 
     const handleVisibilityChange = () => {
-      if (document.visibilityState === "visible") void refresh();
+      if (document.visibilityState === "visible" && Date.now() - lastFetchedAt.current >= 20_000) {
+        void refresh();
+      }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
 

@@ -83,12 +83,22 @@ export function proposalWithLedgerSnapshot(proposal: DebitNoteProposalRow, ledge
   };
 }
 
+const INR_FORMATTER = new Intl.NumberFormat("en-IN");
+
+function formatInr(value: number) {
+  return INR_FORMATTER.format(value);
+}
+
 function proposalIdentityKey(proposal: DebitNoteProposalRow) {
+  const createdAnchor = proposal.status === "created_in_tally"
+    ? String(proposal.tally_voucher_guid || proposal.tally_voucher_id || proposal.id)
+    : "";
   return [
     normalizeLedgerName(proposal.company_name),
     normalizeLedgerName(proposal.party_ledger_name),
     normalizeLedgerName(proposal.linked_invoice_number),
     toNumber(proposal.recoverable_amount).toFixed(2),
+    createdAnchor,
   ].join("|");
 }
 
@@ -175,7 +185,7 @@ export function serializeTallyCandidate(params: {
     : "SHORT";
   const referenceNumber = `DN-CD-${referenceName || "INVOICE"}-${referenceSuffix}`.slice(0, 120);
   const stagedNarration = reversalPlan
-    ? ` Tally invoice is treated as net after ${reversalPlan.initialDiscount.ratePercent}%: gross basis ₹${reversalPlan.grossInvoiceAmount.toLocaleString("en-IN")}; payable now ₹${reversalPlan.currentPayableAmount.toLocaleString("en-IN")}; cumulative reversal ₹${reversalPlan.totalReversalRequired.toLocaleString("en-IN")}; already created ₹${toNumber(params.alreadyCreatedReversalAmount).toLocaleString("en-IN")}.`
+    ? ` Tally invoice is treated as net after ${reversalPlan.initialDiscount.ratePercent}%: gross basis ₹${formatInr(reversalPlan.grossInvoiceAmount)}; payable now ₹${formatInr(reversalPlan.currentPayableAmount)}; cumulative reversal ₹${formatInr(reversalPlan.totalReversalRequired)}; already created ₹${formatInr(toNumber(params.alreadyCreatedReversalAmount))}.`
     : "";
 
   return {
@@ -283,13 +293,14 @@ export function serializePaymentFollowUp(params: {
   analysis: CashDiscountNarrationAnalysis;
   today: string;
   createdTierReversalAmount?: number;
+  timing?: ReturnType<typeof derivePaymentFollowUpTiming>;
 }) {
   const originalInvoiceAmount = toNumber(params.bill.originalAmount);
   const outstandingAmount = toNumber(params.bill.pendingAmount);
   const amountReceived = Math.max(originalInvoiceAmount - outstandingAmount, 0);
   const invoiceDate = String(params.bill.invoiceDate ?? '').slice(0, 10) || null;
   const invoiceNumber = toText(params.bill.referenceName ?? params.bill.voucherNumber, 240) || null;
-  const timing = derivePaymentFollowUpTiming(params.bill, params.today);
+  const timing = params.timing ?? derivePaymentFollowUpTiming(params.bill, params.today);
   const raw = params.ledger?.raw_payload ?? {};
   const needsReview = timing.ageBasis === 'missing_dates' || params.bill.invoiceEvidenceAmbiguous === true || outstandingAmount > originalInvoiceAmount + 1;
   const followUpStatus: PaymentFollowUpStatus = needsReview ? 'needs_review' : (timing.ageDays ?? 0) > 30 ? 'escalate' : 'needs_follow_up';
@@ -300,7 +311,7 @@ export function serializePaymentFollowUp(params: {
     paymentCategory: params.analysis.paymentCategory,
     ageBasis: timing.ageBasis, ageDays: timing.ageDays, ageLabel: timing.ageLabel, dueDate: timing.dueDate,
     title: needsReview ? 'Invoice evidence needs review' : 'Payment pending',
-    nextAction: needsReview ? 'Confirm invoice dates, terms and allocations in Tally before scheduling reminders.' : 'Follow up for ₹' + outstandingAmount.toLocaleString('en-IN') + '. ' + timing.ageLabel + '.',
+    nextAction: needsReview ? 'Confirm invoice dates, terms and allocations in Tally before scheduling reminders.' : 'Follow up for ₹' + formatInr(outstandingAmount) + '. ' + timing.ageLabel + '.',
     partyLedgerName: params.ledgerName, partyGstin: params.ledger?.gstin ?? null,
     partyPhone: readRawText(raw, 'phone', 80), partyEmail: readRawText(raw, 'email', 320),
     linkedInvoiceNumber: invoiceNumber, linkedInvoiceDate: invoiceDate,

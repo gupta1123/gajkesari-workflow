@@ -235,6 +235,7 @@ export function parseCashDiscountTerms(sourceNarration: string | null | undefine
 }
 
 export function analyseCashDiscountNarration(input: {
+  invoiceEvidenceAmbiguous?: boolean;
   narration: string | null | undefined;
   invoiceDate: string | null | undefined;
   originalAmount: number;
@@ -293,6 +294,10 @@ export function analyseCashDiscountNarration(input: {
     reversalPlan,
   };
 
+  if (input.invoiceEvidenceAmbiguous && terms.length) {
+    return { ...base, deterministicStatus: "receipt_amount_unverified",
+      deterministicReason: "Review payments and unallocated credits in Tally before recovering CD." };
+  }
   if (terms.length === 0) {
     return {
       ...base,

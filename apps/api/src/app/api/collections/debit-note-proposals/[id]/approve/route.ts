@@ -111,6 +111,8 @@ export async function POST(
         commandConnectionId: commandConnection.id,
       },
     });
+    const { wakeTallyConnector } = await import("@/lib/tally/command-wake");
+    await wakeTallyConnector(target.connectionId).catch(() => {});
 
     return jsonWithCors(request, {
       proposal: serializeDebitNoteProposal(updatedData as unknown as DebitNoteProposalRow),

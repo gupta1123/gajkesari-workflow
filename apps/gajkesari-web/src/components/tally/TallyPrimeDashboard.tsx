@@ -821,8 +821,8 @@ export function TallyPrimeDashboard({ initialView = "home" }: TallyPrimeDashboar
     if (!selectedConnectionId) return;
     void refreshStatus(selectedConnectionId);
     const timer = window.setInterval(() => {
-      void refreshStatus(selectedConnectionId);
-    }, 15_000);
+      if (document.visibilityState === "visible") void refreshStatus(selectedConnectionId);
+    }, 30_000);
 
     return () => window.clearInterval(timer);
   }, [refreshStatus, selectedConnectionId]);

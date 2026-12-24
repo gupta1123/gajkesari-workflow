@@ -56,14 +56,14 @@ function businessDateText(date = /* @__PURE__ */ new Date(), timeZone = DEFAULT_
 // apps/api/src/lib/payment-terms.ts
 function classifyPaymentNarration(value) {
   const text = String(value ?? "").toUpperCase().replace(/\bR[.\s]*T[.\s]*G[.\s]*S\b/g, "RTGS").replace(/[.\s_-]+/g, " ").trim();
-  if (text.startsWith("CASH DISCOUNT RECOVERY AGAINST INVOICE")) return { category: null, ambiguous: false };
+  if (text.includes("CASH DISCOUNT RECOVERY AGAINST INVOICE")) return { category: null, ambiguous: false };
   const advance = /\bADVANCE RTGS\b/.test(text);
   const sameDay = /\bSAME DAY RTGS\b/.test(text);
   if (advance && sameDay) return { category: null, ambiguous: true };
   return { category: advance ? "advance_rtgs" : sameDay ? "same_day_rtgs" : null, ambiguous: false };
 }
 function isNonSalesVoucher(type) {
-  return ["debitnote", "creditnote", "receipt", "payment", "journal", "purchase", "contra"].includes(String(type ?? "").toLowerCase().replace(/[\s_-]+/g, ""));
+  return /\b(?:debit\s*note|credit\s*note|receipt|payment|journal|purchase|contra)\b/i.test(String(type ?? ""));
 }
 function validPaymentDate(value) {
   const text = String(value ?? "").trim().slice(0, 10);
@@ -158,7 +158,7 @@ function currentCashDiscountEligibility(input) {
   };
 }
 function initialCashDiscountEligibility(input) {
-  const invoiceDate = String(input.invoiceDate ?? "").slice(0, 10);
+  const invoiceDate = validPaymentDate(input.invoiceDate);
   if (!invoiceDate || !Number.isFinite(input.grossInvoiceAmount) || input.grossInvoiceAmount <= 0) return null;
   const terms = normalizeTerms(input.terms);
   if (terms.length === 0) return null;
@@ -203,35 +203,21 @@ function createUnpaidReversalPlan(input) {
     totalReversalRequired: asMoney(Math.max(currentPayableAmount - input.invoiceNetAmount, 0))
   };
 }
-function parseCashDiscountNarration(sourceNarration) {
-  const parsed = classifyPaymentNarration(sourceNarration);
-  const category = parsed.category;
-  const ratePercent = category === "advance_rtgs" ? 1.5 : 1;
-  const terms = category ? [{ ratePercent, eligibilityDays: category === "advance_rtgs" ? -1 : 0, periodSource: "explicit", paymentCategory: category }] : [];
-  return {
-    matchedCashDiscountContext: category === "advance_rtgs" ? "ADVANCE RTGS" : category === "same_day_rtgs" ? "SAME DAY RTGS" : parsed.ambiguous ? "Conflicting RTGS terms" : null,
-    hasCashDiscountContext: Boolean(category) || parsed.ambiguous,
-    supportedRates: category ? [ratePercent] : [],
-    unsupportedRates: [],
-    terms
-  };
-}
-function parseCashDiscountTerms(sourceNarration) {
-  return parseCashDiscountNarration(sourceNarration).terms;
-}
 function analyseCashDiscountNarration(input) {
   const sourceNarration = String(input.narration ?? "").trim();
   const parsed = classifyPaymentNarration(sourceNarration);
-  const terms = parseCashDiscountTerms(sourceNarration);
-  const requirement = parsed.category ? paymentRequirement(parsed.category, input.invoiceDate) : null;
+  const category = parsed.category;
+  const terms = category ? [{ ratePercent: category === "advance_rtgs" ? 1.5 : 1, eligibilityDays: category === "advance_rtgs" ? -1 : 0, periodSource: "explicit", paymentCategory: category }] : [];
+  const matchedCashDiscountContext = category === "advance_rtgs" ? "ADVANCE RTGS" : category === "same_day_rtgs" ? "SAME DAY RTGS" : parsed.ambiguous ? "Conflicting RTGS terms" : null;
+  const requirement = category ? paymentRequirement(category, input.invoiceDate) : null;
   const receiptDate = validPaymentDate(input.receiptDate);
   const matchedReceiptAmount = input.matchedReceiptAmount != null && Number.isFinite(Number(input.matchedReceiptAmount)) ? asMoney(Number(input.matchedReceiptAmount)) : null;
   const reversalPlan = requirement ? createUnpaidReversalPlan({ terms, invoiceDate: input.invoiceDate, invoiceNetAmount: input.originalAmount, today: input.today }) : null;
   const expectedDiscounts = terms.map((term) => ({ ratePercent: term.ratePercent, amount: asMoney((reversalPlan?.grossInvoiceAmount ?? input.originalAmount) * term.ratePercent / 100) }));
   const base = {
-    paymentCategory: parsed.category,
+    paymentCategory: category,
     sourceNarration,
-    matchedCashDiscountContext: parseCashDiscountNarration(sourceNarration).matchedCashDiscountContext,
+    matchedCashDiscountContext,
     terms,
     termsLabel: terms.length ? formatCashDiscountTerms(terms) : null,
     finalEligibilityDays: requirement?.eligibilityDays ?? null,
@@ -254,7 +240,16 @@ function analyseCashDiscountNarration(input) {
     if (!receiptDate) return result("receipt_date_not_found", "No linked receipt date proves payment against this invoice.");
     if (matchedReceiptAmount === null || !moneyClose(matchedReceiptAmount, input.originalAmount)) return result("receipt_amount_unverified", "Linked receipts do not prove full payment of this invoice.");
     if (receiptDate <= requirement.deadline) return { ...result("discount_taken_within_window", "Full payment met the agreed RTGS requirement."), reversalPlan: reversalPlan ? { ...reversalPlan, activeDiscount: reversalPlan.initialDiscount, currentPayableAmount: input.originalAmount, totalReversalRequired: 0 } : null };
-    return result("late_payment_discount_expired", "Full payment arrived after the RTGS deadline. Recover the category CD separately from the settled invoice.");
+    const lateReversalPlan = createUnpaidReversalPlan({
+      terms,
+      invoiceDate: input.invoiceDate,
+      invoiceNetAmount: input.originalAmount,
+      today: receiptDate
+    });
+    return {
+      ...result("late_payment_discount_expired", "Full payment arrived after the RTGS deadline. Recover the category CD separately from the settled invoice."),
+      reversalPlan: lateReversalPlan ?? reversalPlan
+    };
   }
   if (input.today <= requirement.deadline) return result("within_eligibility_window", `Payment is required by ${requirement.deadline} (IST).`);
   return result("unpaid_discount_tier_expired", `The ${requirement.category === "advance_rtgs" ? "advance" : "same-day"} payment requirement was missed. Recover the full ${requirement.ratePercent}% category discount and follow up for the remaining Tally balance.`);
@@ -455,12 +450,18 @@ function proposalWithLedgerSnapshot(proposal, ledger) {
     }
   };
 }
+var INR_FORMATTER = new Intl.NumberFormat("en-IN");
+function formatInr(value) {
+  return INR_FORMATTER.format(value);
+}
 function proposalIdentityKey(proposal) {
+  const createdAnchor = proposal.status === "created_in_tally" ? String(proposal.tally_voucher_guid || proposal.tally_voucher_id || proposal.id) : "";
   return [
     normalizeLedgerName(proposal.company_name),
     normalizeLedgerName(proposal.party_ledger_name),
     normalizeLedgerName(proposal.linked_invoice_number),
-    toNumber(proposal.recoverable_amount).toFixed(2)
+    toNumber(proposal.recoverable_amount).toFixed(2),
+    createdAnchor
   ].join("|");
 }
 function proposalRank(proposal) {
@@ -517,7 +518,7 @@ function serializeTallyCandidate(params) {
   const reversalPlan = params.analysis.reversalPlan;
   const referenceSuffix = isUnpaidTierReversal ? `T${reversalPlan?.activeDiscount?.eligibilityDays ?? "FINAL"}` : "SHORT";
   const referenceNumber = `DN-CD-${referenceName || "INVOICE"}-${referenceSuffix}`.slice(0, 120);
-  const stagedNarration = reversalPlan ? ` Tally invoice is treated as net after ${reversalPlan.initialDiscount.ratePercent}%: gross basis \u20B9${reversalPlan.grossInvoiceAmount.toLocaleString("en-IN")}; payable now \u20B9${reversalPlan.currentPayableAmount.toLocaleString("en-IN")}; cumulative reversal \u20B9${reversalPlan.totalReversalRequired.toLocaleString("en-IN")}; already created \u20B9${toNumber(params.alreadyCreatedReversalAmount).toLocaleString("en-IN")}.` : "";
+  const stagedNarration = reversalPlan ? ` Tally invoice is treated as net after ${reversalPlan.initialDiscount.ratePercent}%: gross basis \u20B9${formatInr(reversalPlan.grossInvoiceAmount)}; payable now \u20B9${formatInr(reversalPlan.currentPayableAmount)}; cumulative reversal \u20B9${formatInr(reversalPlan.totalReversalRequired)}; already created \u20B9${formatInr(toNumber(params.alreadyCreatedReversalAmount))}.` : "";
   return {
     id: `tally:${Buffer.from(`${params.ledgerName}|${referenceName}|${recoverableAmount.toFixed(2)}|${referenceSuffix}`).toString("base64url")}`,
     connectionId: params.connectionId,
@@ -604,7 +605,7 @@ function serializePaymentFollowUp(params) {
   const amountReceived = Math.max(originalInvoiceAmount - outstandingAmount, 0);
   const invoiceDate = String(params.bill.invoiceDate ?? "").slice(0, 10) || null;
   const invoiceNumber = toText(params.bill.referenceName ?? params.bill.voucherNumber, 240) || null;
-  const timing = derivePaymentFollowUpTiming(params.bill, params.today);
+  const timing = params.timing ?? derivePaymentFollowUpTiming(params.bill, params.today);
   const raw = params.ledger?.raw_payload ?? {};
   const needsReview = timing.ageBasis === "missing_dates" || params.bill.invoiceEvidenceAmbiguous === true || outstandingAmount > originalInvoiceAmount + 1;
   const followUpStatus = needsReview ? "needs_review" : (timing.ageDays ?? 0) > 30 ? "escalate" : "needs_follow_up";
@@ -618,7 +619,7 @@ function serializePaymentFollowUp(params) {
     ageLabel: timing.ageLabel,
     dueDate: timing.dueDate,
     title: needsReview ? "Invoice evidence needs review" : "Payment pending",
-    nextAction: needsReview ? "Confirm invoice dates, terms and allocations in Tally before scheduling reminders." : "Follow up for \u20B9" + outstandingAmount.toLocaleString("en-IN") + ". " + timing.ageLabel + ".",
+    nextAction: needsReview ? "Confirm invoice dates, terms and allocations in Tally before scheduling reminders." : "Follow up for \u20B9" + formatInr(outstandingAmount) + ". " + timing.ageLabel + ".",
     partyLedgerName: params.ledgerName,
     partyGstin: params.ledger?.gstin ?? null,
     partyPhone: readRawText(raw, "phone", 80),
@@ -654,8 +655,12 @@ function liveCashDiscountLedgerRow(value) {
   };
 }
 function analyseLiveCashDiscountSnapshot(params) {
+  const mode = params.mode ?? "all";
+  const includeFollowUps = mode === "all" || mode === "followups";
+  const includeCashDiscount = mode === "all" || mode === "cd";
+  const includeNarrationAnalysis = mode === "all";
   const ledgerByName = new Map(params.ledgers.map((ledger) => [normalizeLedgerName(ledger.tally_name), ledger]));
-  const createdProposals = params.createdProposals ?? [];
+  const createdProposals = includeCashDiscount ? params.createdProposals ?? [] : [];
   const createdReversalByInvoice = /* @__PURE__ */ new Map();
   for (const proposal of createdProposals) {
     if (!String(proposal.reason_code || "").startsWith("cash_discount_")) continue;
@@ -667,16 +672,26 @@ function analyseLiveCashDiscountSnapshot(params) {
   const narrationReviewRows = [];
   const result = params.openBillsResult?.result && typeof params.openBillsResult.result === "object" ? params.openBillsResult.result : params.openBillsResult;
   const byLedger = result?.byLedger && typeof result.byLedger === "object" ? result.byLedger : {};
+  const incompleteReviewRows = [];
   for (const [bucketLedgerName, bucket] of Object.entries(byLedger)) {
-    if (bucket.complete === false) continue;
-    for (const bill of [...bucket.openBills ?? [], ...bucket.settledBills ?? []]) {
+    if (bucket.complete === false) {
+      incompleteReviewRows.push({
+        customer: toText(bucket?.ledgerName ?? bucketLedgerName, 500) || bucketLedgerName,
+        reference: null,
+        reason: "Tally did not return a complete balance read for this customer. Refresh and try again."
+      });
+      continue;
+    }
+    const billsToScan = includeCashDiscount ? [...bucket.openBills ?? [], ...bucket.settledBills ?? []] : bucket.openBills ?? [];
+    for (const bill of billsToScan) {
       const ledgerName = toText(bill.ledgerName ?? bucket?.ledgerName ?? bucketLedgerName, 500);
-      const billKey = `${normalizeLedgerName(ledgerName)}|${normalizeLedgerName(bill.referenceName)}|${normalizeLedgerName(bill.voucherNumber)}`;
+      const invoiceDate = String(bill.invoiceDate ?? "").slice(0, 10);
+      const billKey = `${normalizeLedgerName(ledgerName)}|${normalizeLedgerName(bill.referenceName)}|${normalizeLedgerName(bill.voucherNumber)}|${invoiceDate}`;
       if (seenBillKeys.has(billKey)) continue;
       seenBillKeys.add(billKey);
       const originalAmount = toNumber(bill.originalAmount);
-      const pendingAmount = toNumber(bill.pendingAmount);
-      const invoiceDate = String(bill.invoiceDate ?? "").slice(0, 10);
+      const rawPending = toNumber(bill.pendingAmount);
+      const pendingAmount = Math.abs(rawPending) <= 5e-3 ? 0 : rawPending;
       if (!ledgerName || bill.kind === "advance" || isNonSalesVoucher(bill.sourceVoucherType) || originalAmount <= 0 || pendingAmount < 0) continue;
       narrationReviewRows.push({
         ledgerName,
@@ -694,8 +709,8 @@ function analyseLiveCashDiscountSnapshot(params) {
       });
     }
   }
-  const narratedDiscountRows = narrationReviewRows.filter((row) => row.analysis.terms.length > 0);
-  const narrationAnalysis = narrationReviewRows.map((row) => ({
+  const narratedDiscountRows = includeCashDiscount ? narrationReviewRows.filter((row) => row.analysis.terms.length > 0) : [];
+  const narrationAnalysis = includeNarrationAnalysis ? narrationReviewRows.map((row) => ({
     partyLedgerName: row.ledgerName,
     linkedInvoiceNumber: toText(row.bill.referenceName ?? row.bill.voucherNumber, 240) || null,
     linkedInvoiceDate: String(row.bill.invoiceDate ?? "").slice(0, 10) || null,
@@ -717,18 +732,25 @@ function analyseLiveCashDiscountSnapshot(params) {
       deterministicReason: row.analysis.deterministicReason,
       calculationVersion: "collections_rtgs_v4"
     }
-  }));
-  const paymentFollowUps = sortPaymentFollowUpsByPriority(narrationReviewRows.filter((row) => toNumber(row.bill.pendingAmount) > 5e-3).filter((row) => derivePaymentFollowUpTiming(row.bill, today).eligible).map((row) => serializePaymentFollowUp({
-    bill: row.bill,
-    ledgerName: row.ledgerName,
-    ledger: ledgerByName.get(normalizeLedgerName(row.ledgerName)),
-    analysis: row.analysis,
-    today,
-    createdTierReversalAmount: createdReversalByInvoice.get(
-      invoiceIdentityKey(row.ledgerName, toText(row.bill.referenceName ?? row.bill.voucherNumber, 240) || null)
-    )
-  })).filter(isCollectionOnlyPaymentFollowUp));
-  const tallyCandidates = narratedDiscountRows.filter((row) => isCashDiscountRecoveryStatus(row.analysis.deterministicStatus)).map((row) => {
+  })) : [];
+  const paymentFollowUps = includeFollowUps ? sortPaymentFollowUpsByPriority(narrationReviewRows.flatMap((row) => {
+    if (toNumber(row.bill.pendingAmount) <= 5e-3) return [];
+    const timing = derivePaymentFollowUpTiming(row.bill, today);
+    if (!timing.eligible) return [];
+    const serialized = serializePaymentFollowUp({
+      bill: row.bill,
+      ledgerName: row.ledgerName,
+      ledger: ledgerByName.get(normalizeLedgerName(row.ledgerName)),
+      analysis: row.analysis,
+      today,
+      timing,
+      createdTierReversalAmount: createdReversalByInvoice.get(
+        invoiceIdentityKey(row.ledgerName, toText(row.bill.referenceName ?? row.bill.voucherNumber, 240) || null)
+      )
+    });
+    return isCollectionOnlyPaymentFollowUp(serialized) ? [serialized] : [];
+  })) : [];
+  const tallyCandidates = includeCashDiscount ? narratedDiscountRows.filter((row) => isCashDiscountRecoveryStatus(row.analysis.deterministicStatus)).map((row) => {
     const invoiceNumber = toText(row.bill.referenceName ?? row.bill.voucherNumber, 240) || null;
     const alreadyCreatedReversalAmount = createdReversalByInvoice.get(invoiceIdentityKey(row.ledgerName, invoiceNumber)) ?? 0;
     const requiredReversalAmount = toNumber(row.analysis.reversalPlan?.totalReversalRequired);
@@ -750,7 +772,7 @@ function analyseLiveCashDiscountSnapshot(params) {
     const leftDate = Date.parse(`${left.linkedInvoiceDate ?? ""}T00:00:00.000Z`) || 0;
     const rightDate = Date.parse(`${right.linkedInvoiceDate ?? ""}T00:00:00.000Z`) || 0;
     return leftDate !== rightDate ? leftDate - rightDate : String(left.partyLedgerName).localeCompare(String(right.partyLedgerName));
-  });
+  }) : [];
   const serializedCreated = createdProposals.map(serializeDebitNoteProposal);
   const proposals = [...tallyCandidates, ...serializedCreated];
   const recoverableAmount = tallyCandidates.reduce((sum, row) => sum + row.recoverableAmount, 0);
@@ -791,6 +813,16 @@ function analyseLiveCashDiscountSnapshot(params) {
       cashDiscountTracker: proposals,
       debitNoteQueue: proposals
     },
+    settlementReviews: [
+      ...incompleteReviewRows,
+      ...narrationReviewRows.filter(
+        (row) => includeCashDiscount && ["receipt_amount_unverified", "receipt_date_not_found", "cash_discount_rate_missing"].includes(row.analysis.deterministicStatus)
+      ).map(({ ledgerName, bill, analysis }) => ({
+        customer: ledgerName,
+        reference: bill.referenceName || bill.voucherNumber,
+        reason: analysis.deterministicReason
+      }))
+    ],
     narrationAnalysis,
     notes: params.preview ? ["Live Tally results are ready; confirmed debit-note history is being reconciled in the background."] : [
       "Cash-discount terms are calculated from a live Tally response held only in memory.",
@@ -817,11 +849,14 @@ function buildLiveCashDiscountDashboard(params) {
     ledgers,
     createdProposals,
     connectionStatus: params.connectionStatus,
-    lastHeartbeatAt: params.lastHeartbeatAt
+    lastHeartbeatAt: params.lastHeartbeatAt,
+    mode: params.followUps ? "followups" : "cd"
   });
   return params.followUps ? followUpsDashboard(dashboard) : { ...dashboard, scanSummary: scan.scanSummary ?? null };
 }
 export {
+  analyseCashDiscountNarration,
   buildLiveCashDiscountDashboard,
+  isCashDiscountRecoveryStatus,
   resolveScopedLedgers
 };

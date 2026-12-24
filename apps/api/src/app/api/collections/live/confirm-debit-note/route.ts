@@ -91,6 +91,21 @@ async function POSTHandler(request: Request) {
     const sourceProposal = commandPayload.sourceProposal && typeof commandPayload.sourceProposal === "object"
       ? (commandPayload.sourceProposal as Record<string, unknown>)
       : {};
+    let companyDatasetId = toNullableText(sourceProposal.companyDatasetId, 80) ?? toNullableText(commandPayload.companyDatasetId, 80);
+    if (!companyDatasetId && connection.installation_ref) {
+      const targetCompanyName = toNullableText(commandPayload.companyName, 240) ?? connection.last_company_name;
+      if (targetCompanyName) {
+        const { data: ds } = await supabase
+          .from("tally_company_datasets")
+          .select("id")
+          .eq("owner_user_id", user.id)
+          .eq("installation_id", connection.installation_ref)
+          .eq("company_name", targetCompanyName)
+          .limit(1)
+          .maybeSingle();
+        if (ds?.id) companyDatasetId = String(ds.id);
+      }
+    }
     const now = new Date().toISOString();
     const amount = toNumber(commandPayload.amount);
     const { data: inserted, error: insertError } = await supabase
@@ -98,6 +113,7 @@ async function POSTHandler(request: Request) {
       .insert({
         owner_user_id: user.id,
         connection_id: connectionId,
+        ...(companyDatasetId ? { company_dataset_id: companyDatasetId } : {}),
         company_name: toNullableText(commandPayload.companyName, 240) ?? connection.last_company_name,
         financial_year: toNullableText(sourceProposal.financialYear, 20),
         source_transaction_id: null,

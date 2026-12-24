@@ -18,6 +18,7 @@ import {
 import { apiFetch } from "@/lib/api-client";
 import { resolveTallyConnectionId } from "@/lib/resolve-tally-connection";
 import { loadLiveCashDiscountDashboard, peekLiveDashboard, queueLiveDebitNote, type ScanInfo } from "@/lib/cash-discount-live-dashboard";
+import { SettlementReview, type ReviewCustomer } from "./SettlementReview";
 
 type CompanyOption = {
   id: string;
@@ -133,6 +134,7 @@ type LiveTallyConnection = {
 };
 
 type DashboardPayload = {
+  settlementReviews?: ReviewCustomer[];
   setupRequired?: boolean;
   error?: string;
   company?: {
@@ -158,24 +160,35 @@ const CASH_DISCOUNT_LIVE = process.env.NEXT_PUBLIC_CASH_DISCOUNT_LIVE === "true"
 
 type ActiveView = "needsAction" | "done" | "rules";
 
+const CD_INR_FMT = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  maximumFractionDigits: 0,
+});
+const CD_INR_EXACT_FMT = new Intl.NumberFormat("en-IN", {
+  style: "currency",
+  currency: "INR",
+  maximumFractionDigits: 2,
+});
+const CD_DATE_FMT = new Intl.DateTimeFormat("en-IN", {
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+});
+
 function formatMoney(value?: number | null) {
   if (value === null || value === undefined || Number.isNaN(value)) return "-";
-  return new Intl.NumberFormat("en-IN", {
+  return CD_INR_FMT.format(value);
+}
 
-
-    style: "currency",
-    currency: "INR",
-    maximumFractionDigits: 0,
-  }).format(value);
+function formatExactMoney(value?: number | null) {
+  if (value === null || value === undefined || Number.isNaN(value)) return "-";
+  return CD_INR_EXACT_FMT.format(value);
 }
 
 function formatDate(value?: string | null) {
   if (!value) return "-";
-  return new Intl.DateTimeFormat("en-IN", {
-    day: "2-digit",
-    month: "short",
-    year: "numeric",
-  }).format(new Date(value));
+  return CD_DATE_FMT.format(new Date(value));
 }
 
 function daysPast(value?: string | null) {
@@ -192,16 +205,16 @@ function sumRecoverable(values: DebitNoteProposal[]) {
 }
 
 function statusClass(value?: string) {
-  if (value === "created_in_tally") return "border-emerald-250 bg-emerald-50 text-emerald-800";
-  if (value === "queued_in_tally" || value === "approved") return "border-amber-250 bg-amber-50 text-amber-800";
-  if (value === "failed") return "border-red-250 bg-red-50 text-red-800";
+  if (value === "created_in_tally") return "border-emerald-200 bg-emerald-50 text-emerald-800";
+  if (value === "queued_in_tally" || value === "approved") return "border-amber-200 bg-amber-50 text-amber-800";
+  if (value === "failed") return "border-red-200 bg-red-50 text-red-800";
   // A proposal that is ready to create reads as positive, not as an empty outline.
   return "border-emerald-200 bg-emerald-50 text-emerald-800";
 }
 
 function messageStatusClass(value?: string | null) {
-  if (value === "sent") return "border-emerald-250 bg-emerald-50 text-emerald-800";
-  if (value === "failed") return "border-red-255 bg-red-50 text-red-800";
+  if (value === "sent") return "border-emerald-200 bg-emerald-50 text-emerald-800";
+  if (value === "failed") return "border-red-200 bg-red-50 text-red-800";
   return "border-slate-200 bg-white text-slate-500";
 }
 
@@ -242,7 +255,7 @@ function issueLabel(proposal: DebitNoteProposal) {
   if (proposal.lastError) return "Tally action failed";
   if (proposal.status === "queued_in_tally" || proposal.status === "approved") return "Creating debit note";
   if (proposal.issueType === "invoice_unpaid") return "Invoice still unpaid";
-  if (proposal.issueType === "partial_unpaid") return "Payment partially pending";
+  if (proposal.issueType === "partial_unpaid") return "Part paid";
   return "Late short payment";
 }
 
@@ -304,9 +317,8 @@ function customerInitials(name: string) {
 
 function getTenDigitPhone(value: string) {
   const digits = value.replace(/\D/g, "");
-  if (digits.length === 10) return digits;
-  if (digits.length === 12 && digits.startsWith("91")) return digits.slice(2);
-  return null;
+  const ten = digits.length === 10 ? digits : digits.length === 12 && digits.startsWith("91") ? digits.slice(2) : null;
+  return ten && /^[6-9]\d{9}$/.test(ten) ? ten : null;
 }
 
 function ContactMeta({ proposal }: { proposal: DebitNoteProposal }) {
@@ -456,18 +468,25 @@ export function CollectionsDashboardPage() {
     [companies, selectedCompanyId, selectedConnectionId]
   );
 
-  const loadCompanies = useCallback(async (fromCache = false) => {
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const cachedCompanyIdRef = useRef<string>("");
+  const lastLiveCheckConnectionRef = useRef<string>("");
+
+  const loadCompanies = useCallback(async (fromCache = false, knownConnectionId?: string) => {
     const cached = fromCache ? readCompaniesCache<CompanyOption>() : null;
     if (cached) {
       // Start from the last known company so the scan begins now; the fresh list replaces it when it arrives.
       const known = uniqueCompanyOptions(cached.companies);
+      const cachedConnId = known.find((company) => company.id === cached.selectedCompanyId)?.connectionId ?? known[0]?.connectionId ?? "";
+      cachedCompanyIdRef.current = cached.selectedCompanyId;
       setCompanies(known);
       setSelectedCompanyId(cached.selectedCompanyId);
-      setSelectedConnectionId(known.find((company) => company.id === cached.selectedCompanyId)?.connectionId ?? known[0]?.connectionId ?? "");
-      void loadCompanies(false).catch(() => undefined);
+      setSelectedConnectionId(cachedConnId);
+      void loadCompanies(false, cachedConnId).catch(() => undefined);
       return known;
     }
-    const connectorId = selectedConnectionId || (await resolveTallyConnectionId());
+    const connectorId = knownConnectionId || selectedConnectionId || (await resolveTallyConnectionId());
     if (!connectorId) throw new Error("Connect a Tally connector first.");
     const response = await apiFetch(`/api/tally/companies?connectionId=${encodeURIComponent(connectorId)}`, { cache: "no-store" });
     if (!response.ok) throw new Error(await readError(response));
@@ -497,31 +516,46 @@ export function CollectionsDashboardPage() {
       companyName = selectedCompany?.companyName ?? "",
       financialYear: string | null = selectedCompany?.financialYear ?? null
     ) => {
+      loadAbortRef.current?.abort();
+      const seq = ++loadSeqRef.current;
       if (!connectionId) {
         setDashboard(null);
         return;
       }
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
       if (CASH_DISCOUNT_LIVE && companyName) {
         // Show the last result for this company at once; Tally is re-read behind it.
         const previous = peekLiveDashboard<DashboardPayload>({ connectionId, companyName, financialYear });
         if (previous) setDashboard(previous.payload);
         setScanProgress("Starting...");
         try {
-          setDashboard(await loadLiveCashDiscountDashboard<DashboardPayload>({
+          const result = await loadLiveCashDiscountDashboard<DashboardPayload>({
             connectionId, companyName, financialYear,
-            onProgress: setScanProgress,
-            onScanInfo: setScanInfo,
-          }));
+            signal: controller.signal,
+            onProgress: (msg) => { if (seq === loadSeqRef.current) setScanProgress(msg); },
+            onScanInfo: (info) => { if (seq === loadSeqRef.current) setScanInfo(info); },
+          });
+          if (seq !== loadSeqRef.current || controller.signal.aborted) return;
+          setDashboard(result);
           // An earlier load that failed (for example with a stale saved connection) is no longer true.
           setMessage((current) => (current && current.text === loadErrorRef.current ? null : current));
+        } catch (error) {
+          if (seq !== loadSeqRef.current || controller.signal.aborted) return;
+          if (error instanceof DOMException && error.name === "AbortError") return;
+          throw error;
         } finally {
-          setScanProgress(null);
+          if (seq === loadSeqRef.current) setScanProgress(null);
         }
         return;
       }
       const params = new URLSearchParams({ connectionId });
       if (companyName) params.set("companyName", companyName);
-      const response = await apiFetch(`/api/collections/dashboard?${params.toString()}`, { cache: "no-store" });
+      const response = await apiFetch(`/api/collections/dashboard?${params.toString()}`, {
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (seq !== loadSeqRef.current || controller.signal.aborted) return;
       const payload = (await response.json().catch(() => ({}))) as DashboardPayload;
       if (!response.ok) throw new Error(payload.error || `Request failed with status ${response.status}`);
       setDashboard(payload);
@@ -627,6 +661,7 @@ export function CollectionsDashboardPage() {
             payload: {
               ledgerName: chunk[0],
               ledgerNames: chunk,
+              queryPurpose: "cd_balances",
               companyName,
               scanId,
             },
@@ -647,26 +682,29 @@ export function CollectionsDashboardPage() {
       try {
         if (!options?.quiet) setLoading(true);
         setMessage(null);
-        setDashboard(null);
+        if (!options?.quiet && !options?.fromCache) setDashboard(null);
         const nextCompanies = await loadCompanies(options?.fromCache);
+        const preferredId = selectedCompanyId || (options?.fromCache ? cachedCompanyIdRef.current : "");
         const company =
-          nextCompanies.find((item) => item.id === selectedCompanyId) ??
+          nextCompanies.find((item) => item.id === preferredId) ??
           nextCompanies.find((item) => item.connectionId === selectedConnectionId) ??
           nextCompanies[0] ??
           null;
         const connectionId = company?.connectionId || selectedConnectionId || "";
         if (company) setSelectedCompanyId(company.id);
         if (connectionId) setSelectedConnectionId(connectionId);
+        if (connectionId) lastLiveCheckConnectionRef.current = connectionId;
         const liveCheck = connectionId ? refreshLiveTallyCompany(connectionId) : Promise.resolve();
         liveCheck.catch(() => undefined); // reported through Promise.all below
         // Set this before the asynchronous Tally scan so the selection effect
         // does not start a second, overlapping scan for the same company.
-        lastLoadedConnectionRef.current = `${connectionId}::${company?.companyName ?? ""}`;
+        const loadKey = `${connectionId}::${company?.companyName ?? ""}::${company?.financialYear ?? ""}`;
+        lastLoadedConnectionRef.current = loadKey;
         if (!CASH_DISCOUNT_LIVE && connectionId && options?.refreshTally !== false) {
           await refreshTallyOpenBills(connectionId, company?.companyName);
         }
         await Promise.all([liveCheck, loadDashboard(connectionId, company?.companyName, company?.financialYear ?? null)]);
-        lastLoadedConnectionRef.current = `${connectionId}::${company?.companyName ?? ""}`;
+        lastLoadedConnectionRef.current = loadKey;
       } catch (error) {
         const text = error instanceof Error ? error.message : "Could not load Cash Discounts data.";
         // The last company is saved in the browser. If its connection no longer exists
@@ -835,13 +873,44 @@ export function CollectionsDashboardPage() {
       }
     }
 
+    const pendingTallyPhoneSaves: Array<{ ledgerName: string; phone: string; commandId: string; connectionId: string }> = [];
+    let requestedTallyPhoneSaves = 0;
+    let failedTallyPhoneQueues = 0;
+    const sentIds = new Set<string>();
+    const totalRequested = whatsappDialogProposals.length;
+
+    const verifyQueuedPhoneSaves = async () => {
+      let verified = 0;
+      if (pendingTallyPhoneSaves.length > 0 && selectedConnectionId) {
+        for (const save of pendingTallyPhoneSaves) {
+          await pollCommand(save.connectionId, save.commandId);
+        }
+        await syncCurrentCompanyLedgers(selectedConnectionId, selectedCompany?.companyName);
+        // Fetch company ledgers once for the whole batch instead of once per phone number.
+        const mastersResp = await apiFetch(`/api/tally/connections/${selectedConnectionId}/masters?type=ledger&limit=5000`, {
+          cache: "no-store",
+        });
+        if (!mastersResp.ok) throw new Error(await readError(mastersResp));
+        const mastersPayload = (await mastersResp.json()) as { masters?: TallyMaster[] };
+        const phoneByLedger = new Map(
+          (mastersPayload.masters ?? []).map((m) => [m.name.trim().toLowerCase(), m.phone ?? null])
+        );
+        for (const save of pendingTallyPhoneSaves) {
+          const storedPhone = phoneByLedger.get(save.ledgerName.trim().toLowerCase()) ?? null;
+          if (getTenDigitPhone(storedPhone ?? "") === save.phone) verified += 1;
+        }
+      }
+      return verified;
+    };
+
     try {
       setWhatsappDialogSending(true);
-      setBulkSendingWhatsapp(whatsappDialogProposals.length > 1);
-      const pendingTallyPhoneSaves: Array<{ ledgerName: string; phone: string; commandId: string; connectionId: string }> = [];
-      let requestedTallyPhoneSaves = 0;
-      let failedTallyPhoneQueues = 0;
+      setBulkSendingWhatsapp(totalRequested > 1);
       for (const proposal of whatsappDialogProposals) {
+        if (proposal.communicationStatus === "sent") {
+          sentIds.add(proposal.id);
+          continue;
+        }
         setSendingWhatsappId(proposal.id);
         const phone = proposal.partyPhone ? undefined : getTenDigitPhone(whatsappPhoneInputs[proposal.id] ?? "");
         const sendResult = await sendWhatsappForProposal(
@@ -854,6 +923,7 @@ export function CollectionsDashboardPage() {
               }
             : undefined
         );
+        sentIds.add(proposal.id);
         if (phone && sendResult.phoneSaveCommandId && sendResult.phoneSaveConnectionId) {
           requestedTallyPhoneSaves += 1;
           pendingTallyPhoneSaves.push({
@@ -868,23 +938,13 @@ export function CollectionsDashboardPage() {
         }
       }
 
-      let verifiedTallyPhoneSaves = 0;
-      if (pendingTallyPhoneSaves.length > 0 && selectedConnectionId) {
-        for (const save of pendingTallyPhoneSaves) {
-          await pollCommand(save.connectionId, save.commandId);
-        }
-        await syncCurrentCompanyLedgers(selectedConnectionId, selectedCompany?.companyName);
-        for (const save of pendingTallyPhoneSaves) {
-          const storedPhone = await readTallyLedgerPhone(selectedConnectionId, save.ledgerName);
-          if (getTenDigitPhone(storedPhone ?? "") === save.phone) verifiedTallyPhoneSaves += 1;
-        }
-      }
+      const verifiedTallyPhoneSaves = await verifyQueuedPhoneSaves();
       setMessage({
         tone: "success",
         text: `${
-          whatsappDialogProposals.length === 1
+          totalRequested === 1
             ? "WhatsApp message sent."
-            : `${whatsappDialogProposals.length} WhatsApp messages sent.`
+            : `${totalRequested} WhatsApp messages sent.`
         }${
           requestedTallyPhoneSaves === 0
             ? ""
@@ -898,6 +958,13 @@ export function CollectionsDashboardPage() {
       setSelectedCreatedIds(new Set());
       await loadDashboard();
     } catch (error) {
+      // Remove already-sent items from the dialog so retrying never double-sends WhatsApp.
+      if (sentIds.size > 0) {
+        setWhatsappDialogProposals((current) => current.filter((p) => !sentIds.has(p.id)));
+      }
+      if (pendingTallyPhoneSaves.length > 0) {
+        await verifyQueuedPhoneSaves().catch(() => undefined);
+      }
       setMessage({ tone: "error", text: error instanceof Error ? error.message : "Could not send WhatsApp message." });
       await loadDashboard().catch(() => undefined);
     } finally {
@@ -919,19 +986,33 @@ export function CollectionsDashboardPage() {
 
   useEffect(() => {
     if (!selectedConnectionId) {
+      lastLiveCheckConnectionRef.current = "";
       setLiveTallyConnection(null);
       setCheckingLiveTallyCompany(false);
       return;
     }
+    if (lastLiveCheckConnectionRef.current === selectedConnectionId) return;
+    lastLiveCheckConnectionRef.current = selectedConnectionId;
     void refreshLiveTallyCompany(selectedConnectionId).catch(() => undefined);
   }, [refreshLiveTallyCompany, selectedConnectionId]);
 
   useEffect(() => {
     if (!selectedConnectionId) return;
     const company = selectedCompany;
-    const loadKey = `${selectedConnectionId}::${company?.companyName ?? ""}`;
+    const loadKey = `${selectedConnectionId}::${company?.companyName ?? ""}::${company?.financialYear ?? ""}`;
     if (lastLoadedConnectionRef.current === loadKey) return;
     lastLoadedConnectionRef.current = loadKey;
+    setSelectedPendingIds(new Set());
+    setSelectedCreatedIds(new Set());
+    setPanelId("");
+    setReviewTarget(null);
+    setBulkBatch([]);
+    setBulkStatus({});
+    setWhatsappDialogProposals([]);
+    setWhatsappPhoneInputs({});
+    setSearch("");
+    setTypeFilter("all");
+    setStatusFilter("all");
     void (async () => {
       setLoading(true);
       setDashboard(null);
@@ -939,7 +1020,7 @@ export function CollectionsDashboardPage() {
         // A company switch must read a new live snapshot. Loading the old saved
         // scan here can show bills belonging to the previously selected company.
         if (!CASH_DISCOUNT_LIVE) await refreshTallyOpenBills(selectedConnectionId, company?.companyName);
-        await loadDashboard(selectedConnectionId, company?.companyName);
+        await loadDashboard(selectedConnectionId, company?.companyName, company?.financialYear ?? null);
       } catch (error) {
         const text = error instanceof Error ? error.message : "Could not load Cash Discounts data.";
         loadErrorRef.current = text;
@@ -950,7 +1031,7 @@ export function CollectionsDashboardPage() {
     })();
   }, [loadDashboard, refreshTallyOpenBills, selectedCompany, selectedConnectionId]);
 
-  const proposals = dashboard?.tabs?.debitNoteQueue ?? [];
+  const proposals = useMemo(() => dashboard?.tabs?.debitNoteQueue ?? [], [dashboard]);
   const rules = dashboard?.rules ?? [];
 
   const activeTallyCompanyName = liveTallyConnection?.lastCompanyName?.trim() ?? "";
@@ -963,8 +1044,8 @@ export function CollectionsDashboardPage() {
       normalizeCompanyName(selectedCompany.companyName) === normalizeCompanyName(activeTallyCompanyName)
   );
 
-  const pendingProposals = proposals.filter(isPendingDebitNote);
-  const createdProposals = proposals.filter(isCreatedDebitNote);
+  const pendingProposals = useMemo(() => proposals.filter(isPendingDebitNote), [proposals]);
+  const createdProposals = useMemo(() => proposals.filter(isCreatedDebitNote), [proposals]);
   const panelProposal = proposals.find((proposal) => proposal.id === panelId);
   const visiblePending = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -984,11 +1065,12 @@ export function CollectionsDashboardPage() {
   }, [pendingProposals, search, typeFilter, statusFilter, sortKey]);
   const reviewProposal = reviewTarget?.kind === "one" ? proposals.find((proposal) => proposal.id === reviewTarget.id) : undefined;
   const selectablePendingProposals = tallyCompanyVerified ? pendingProposals.filter(canCreateInTally) : [];
+  const selectableVisiblePending = tallyCompanyVerified ? visiblePending.filter(canCreateInTally) : [];
   const selectedPendingProposals = selectablePendingProposals.filter((proposal) => selectedPendingIds.has(proposal.id));
   const selectableCreatedProposals = createdProposals.filter((proposal) => proposal.communicationStatus !== "sent");
   const selectedCreatedProposals = selectableCreatedProposals.filter((proposal) => selectedCreatedIds.has(proposal.id));
   const allPendingSelected =
-    selectablePendingProposals.length > 0 && selectablePendingProposals.every((proposal) => selectedPendingIds.has(proposal.id));
+    selectableVisiblePending.length > 0 && selectableVisiblePending.every((proposal) => selectedPendingIds.has(proposal.id));
   const allCreatedSelected =
     selectableCreatedProposals.length > 0 && selectableCreatedProposals.every((proposal) => selectedCreatedIds.has(proposal.id));
   const pendingRecoverableTotal = sumRecoverable(pendingProposals);
@@ -1014,7 +1096,7 @@ export function CollectionsDashboardPage() {
   function toggleAllPending(checked: boolean) {
     setSelectedPendingIds((current) => {
       const next = new Set(current);
-      for (const proposal of selectablePendingProposals) {
+      for (const proposal of selectableVisiblePending) {
         if (checked) next.add(proposal.id);
         else next.delete(proposal.id);
       }
@@ -1053,9 +1135,13 @@ export function CollectionsDashboardPage() {
 
     try {
       setBulkCreating(true);
-      setBulkStatus(Object.fromEntries(batch.map((proposal) => [proposal.id, "waiting" as const])));
-      setMessage({ tone: "info", text: `Creating ${batch.length} debit notes in Tally...` });
-      for (const proposal of batch) {
+      const remaining = batch.filter((proposal) => bulkStatus[proposal.id] !== "done");
+      setBulkStatus((current) => ({
+        ...current,
+        ...Object.fromEntries(remaining.map((proposal) => [proposal.id, "waiting" as const])),
+      }));
+      setMessage({ tone: "info", text: `Creating ${remaining.length} debit note${remaining.length === 1 ? "" : "s"} in Tally...` });
+      for (const proposal of remaining) {
         setApprovingId(proposal.id);
         setBulkStatus((current) => ({ ...current, [proposal.id]: "creating" }));
         try {
@@ -1068,7 +1154,7 @@ export function CollectionsDashboardPage() {
       }
       if (selectedConnectionId) {
         if (!CASH_DISCOUNT_LIVE) await refreshTallyOpenBills(selectedConnectionId, selectedCompany?.companyName);
-        await loadDashboard(selectedConnectionId, selectedCompany?.companyName);
+        await loadDashboard(selectedConnectionId, selectedCompany?.companyName, selectedCompany?.financialYear ?? null);
       } else {
         await loadDashboard();
       }
@@ -1141,6 +1227,8 @@ export function CollectionsDashboardPage() {
           {scanProgress ?? (scanInfo ? scanInfo.label + ": " + scanInfo.detail : "")}
         </p>
       ) : <div className="mb-3" />}
+
+      <SettlementReview customers={dashboard?.settlementReviews} />
 
       {message ? (
         <div
@@ -1270,7 +1358,7 @@ export function CollectionsDashboardPage() {
                           aria-label="Select all debit notes to create"
                           checked={allPendingSelected}
                           className="h-4 w-4 rounded border-[#d6cabb] text-[#2d2d2d] focus:ring-[#2d2d2d]"
-                          disabled={selectablePendingProposals.length === 0 || bulkCreating}
+                          disabled={selectableVisiblePending.length === 0 || bulkCreating}
                           onChange={(event) => toggleAllPending(event.target.checked)}
                           type="checkbox"
                         />
@@ -1636,7 +1724,7 @@ export function CollectionsDashboardPage() {
                               <input
                                 className="h-9 w-full rounded-xl border border-[#e5ddd0] bg-white px-3 text-sm font-semibold text-[#1a1a1a] outline-none transition focus:border-amber-500 focus:ring-2 focus:ring-amber-100"
                                 inputMode="tel"
-                                maxLength={14}
+                                maxLength={20}
                                 onChange={(event) =>
                                   setWhatsappPhoneInputs((current) => ({
                                     ...current,
@@ -1700,10 +1788,10 @@ export function CollectionsDashboardPage() {
         <ReviewDrawer
           busy={reviewTarget.kind === "bulk" ? bulkCreating : approvingId === reviewProposal?.id}
           checked={reviewChecked}
+          checkLabel={reviewTarget.kind === "bulk" ? `I’ve verified these ${bulkBatch.length} debit notes` : "I’ve verified this debit note"}
           confirmDisabled={!tallyCompanyVerified}
           confirmLabel={reviewTarget.kind === "bulk" ? `Create ${bulkBatch.length} debit notes in Tally` : "Create debit note in Tally"}
           onCheck={setReviewChecked}
-          label={reviewTarget.kind === "bulk" ? `${bulkBatch.length} debit notes to create` : undefined}
           onClose={() => { setReviewTarget(null); setBulkStatus({}); }}
           onConfirm={() => {
             const target = reviewTarget;
@@ -1714,17 +1802,26 @@ export function CollectionsDashboardPage() {
           subtitle={reviewTarget.kind === "bulk"
             ? `${bulkBatch.length} invoices selected`
             : `${shortText(reviewProposal?.linkedInvoiceNumber, "No invoice")} · ${formatDate(reviewProposal?.linkedInvoiceDate)}`}
-          tag={reviewTarget.kind === "one" && reviewProposal ? `${DISCOUNT_TYPE_LABEL[discountType(reviewProposal)]}` : undefined}
           title={reviewTarget.kind === "bulk" ? "Create selected debit notes" : reviewProposal?.partyLedgerName ?? ""}
-          total={reviewTarget.kind === "bulk" ? sumRecoverable(bulkBatch) : Number(reviewProposal?.recoverableAmount) || 0}
         >
           {reviewTarget.kind === "bulk" ? (
-            <ReviewBlock title={bulkBusyTitle(bulkStatus, bulkBatch.length)}>
-              <div className="max-h-[52vh] divide-y divide-[#ece6dc] overflow-y-auto">
+            <>
+              <div className="rounded-[14px] border border-[#ece9e2] bg-[#faf9f6] p-5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="text-[30px] font-bold leading-none tracking-[-0.03em] tabular-nums text-[#1c1917]">
+                    +{formatExactMoney(sumRecoverable(bulkBatch))}
+                  </span>
+                  <span className="rounded-full bg-[#efede7] px-2.5 py-1 text-[11.5px] font-medium text-[#57534e]">
+                    {bulkBatch.length} debit notes
+                  </span>
+                </div>
+                <p className="mt-2.5 text-[12.5px] text-[#57534e]">{bulkBusyTitle(bulkStatus, bulkBatch.length)}</p>
+              </div>
+              <div className="mt-4 max-h-[52vh] divide-y divide-[#efede7] overflow-y-auto">
                 {bulkBatch.map((proposal) => {
                   const state = bulkStatus[proposal.id];
                   return (
-                    <div className="flex items-start justify-between gap-3 px-4 py-2.5 text-xs" key={proposal.id}>
+                    <div className="flex items-start justify-between gap-3 py-3 text-xs" key={proposal.id}>
                       <div className="flex min-w-0 items-start gap-2.5">
                         <span className="mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
                           {state === "done" ? <CheckCircle2 className="h-4 w-4 text-emerald-600" />
@@ -1733,48 +1830,81 @@ export function CollectionsDashboardPage() {
                             : <span className="h-2 w-2 rounded-full bg-[#d6cabb]" />}
                         </span>
                         <div className="min-w-0">
-                          <div className="truncate font-semibold text-[#1a1a1a]">{proposal.partyLedgerName}</div>
-                          <div className="truncate text-[11px] text-slate-500">
+                          <div className="truncate font-medium text-[#1c1917]">{proposal.partyLedgerName}</div>
+                          <div className="truncate text-[11.5px] text-[#78716c]">
                             {shortText(proposal.linkedInvoiceNumber, "No invoice")} · {issueLabel(proposal)}
                             {state === "failed" ? " · Not created" : ""}
                           </div>
                         </div>
                       </div>
-                      <span className="shrink-0 font-semibold tabular-nums text-[#1a1a1a]">{formatMoney(proposal.recoverableAmount)}</span>
+                      <span className="shrink-0 font-semibold tabular-nums text-[#1c1917]">{formatExactMoney(proposal.recoverableAmount)}</span>
                     </div>
                   );
                 })}
               </div>
-              <ReviewRow bold label="Total recoverable" value={formatMoney(sumRecoverable(bulkBatch))} />
-            </ReviewBlock>
-          ) : reviewProposal ? (
-            <>
-              <ReviewBlock title="How the amount is worked out">
-                <ReviewRow label="Invoice value" value={formatMoney(reviewProposal.originalInvoiceAmount)} />
-                <ReviewRow label="Received so far" value={formatMoney(reviewProposal.amountReceived)} />
-                {typeof reviewProposal.expectedDiscount === "number" ? <ReviewRow label="Discount allowed" value={formatMoney(reviewProposal.expectedDiscount)} /> : null}
-                <ReviewRow bold label="Debit note amount" value={formatMoney(reviewProposal.recoverableAmount)} />
-              </ReviewBlock>
-              <ReviewBlock title="Effect on outstanding">
-                <ReviewRow label="Pending now" value={formatMoney(reviewProposal.pendingAmount ?? null)} />
-                <ReviewRow
-                  bold
-                  label="After this debit note"
-                  value={formatMoney((reviewProposal.pendingAmount ?? 0) + (Number(reviewProposal.recoverableAmount) || 0))}
-                />
-              </ReviewBlock>
-              <ReviewBlock title="Why this applies">
-                <ReviewRow label="Result" value={issueLabel(reviewProposal)} />
-                <ReviewRow label="Discount deadline" value={formatDate(reviewProposal.discountDeadline)} />
-                <ReviewRow label="Payment received" value={reviewProposal.receiptDate ? formatDate(reviewProposal.receiptDate) : "Not received"} />
-                <ReviewRow label="Rule" value={reviewProposal.cashDiscountRuleName || "Cash discount"} />
-              </ReviewBlock>
-              {reviewProposal.narration ? (
-                <ReviewBlock title="Narration in Tally">
-                  <p className="px-4 py-3 text-xs leading-5 text-slate-600">{reviewProposal.narration}</p>
-                </ReviewBlock>
-              ) : null}
             </>
+          ) : reviewProposal ? (
+            <div className="flex flex-col gap-4">
+              <div className="rounded-[14px] border border-[#ece9e2] bg-[#faf9f6] p-5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="text-[32px] font-bold leading-none tracking-[-0.035em] tabular-nums text-[#1c1917]">
+                    +{formatExactMoney(reviewProposal.recoverableAmount)}
+                  </span>
+                  <span className="rounded-full bg-[#efede7] px-2.5 py-1 text-[11.5px] font-medium text-[#57534e]">
+                    {cdRateBadge(reviewProposal)}
+                  </span>
+                </div>
+                <p className="mt-3 text-[13px] leading-5 text-[#44403c]">{cdWhySentence(reviewProposal)}</p>
+                {reviewProposal.pendingAmount != null ? (
+                  <div className="mt-4 flex items-center justify-between gap-3 border-t border-[#e7e4dc] pt-3.5 text-[12.5px]">
+                    <span className="text-[#78716c]">Invoice balance</span>
+                    <span className="inline-flex items-center gap-1.5 tabular-nums text-[#57534e]">
+                      {formatExactMoney(reviewProposal.pendingAmount)}
+                      <span className="text-[#a8a29e]">→</span>
+                      <strong className="font-semibold text-[#1c1917]">
+                        {formatExactMoney(reviewProposal.pendingAmount + Number(reviewProposal.recoverableAmount))}
+                      </strong>
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="flex items-center justify-between px-0.5 text-[12.5px]">
+                <span className="text-[#78716c]">Debit note date in Tally</span>
+                <span className="font-medium tabular-nums text-[#292524]">{formatDate(reviewProposal.debitNoteDate)}</span>
+              </div>
+
+              <details className="group border-t border-[#efede7] pt-3">
+                <summary className="flex cursor-pointer list-none items-center justify-between text-[12.5px] font-medium text-[#57534e] hover:text-[#1c1917] [&::-webkit-details-marker]:hidden">
+                  <span>Calculation &amp; Tally narration</span>
+                  <span className="text-xs text-[#a8a29e] transition-transform group-open:rotate-180">▾</span>
+                </summary>
+                <div className="mt-3 flex flex-col gap-3 text-xs">
+                  <div className="flex flex-col gap-1.5 text-[#57534e]">
+                    <div className="flex justify-between gap-4">
+                      <span>Invoice value</span>
+                      <b className="font-medium tabular-nums text-[#1c1917]">{formatExactMoney(reviewProposal.originalInvoiceAmount)}</b>
+                    </div>
+                    <div className="flex justify-between gap-4">
+                      <span>Received so far</span>
+                      <b className="font-medium tabular-nums text-[#1c1917]">{formatExactMoney(reviewProposal.amountReceived)}</b>
+                    </div>
+                    {typeof reviewProposal.expectedDiscount === "number" &&
+                      Math.abs(reviewProposal.expectedDiscount - Number(reviewProposal.recoverableAmount)) > 0.01 ? (
+                      <div className="flex justify-between gap-4">
+                        <span>Total category discount</span>
+                        <b className="font-medium tabular-nums text-[#1c1917]">{formatExactMoney(reviewProposal.expectedDiscount)}</b>
+                      </div>
+                    ) : null}
+                  </div>
+                  {reviewProposal.narration ? (
+                    <p className="rounded-[10px] bg-[#faf9f6] px-3 py-2.5 text-[11.5px] leading-5 text-[#57534e]">
+                      {reviewProposal.narration}
+                    </p>
+                  ) : null}
+                </div>
+              </details>
+            </div>
           ) : null}
         </ReviewDrawer>
       ) : null}
@@ -1784,94 +1914,114 @@ export function CollectionsDashboardPage() {
           invoice={panelProposal.linkedInvoiceNumber ?? "Invoice"}
           customer={panelProposal.partyLedgerName}
           status={panelStatus(panelProposal)}
+          hero={{
+            label: cdRateBadge(panelProposal),
+            amount: panelProposal.recoverableAmount,
+            note: cdWhySentence(panelProposal),
+          }}
           invoiceAmount={panelProposal.originalInvoiceAmount}
           received={panelProposal.amountReceived}
           outstanding={panelProposal.pendingAmount ?? (typeof panelProposal.originalInvoiceAmount === "number" && typeof panelProposal.amountReceived === "number" ? Math.max(panelProposal.originalInvoiceAmount - panelProposal.amountReceived, 0) : null)}
           dates={panelDates(panelProposal)}
           facts={[
-            { label: "Cash discount rule", value: panelProposal.cashDiscountRuleName || "Cash discount" },
-            { label: "Debit note amount", value: formatMoney(panelProposal.recoverableAmount) },
-            ...(typeof panelProposal.expectedDiscount === "number" ? [{ label: "Discount allowed", value: formatMoney(panelProposal.expectedDiscount) }] : []),
             ...(panelProposal.tallyVoucherNumber ? [{ label: "Debit note in Tally", value: panelProposal.tallyVoucherNumber }] : []),
-            { label: "WhatsApp", value: panelProposal.partyPhone || "No number on file" },
+            ...(panelProposal.status === "created_in_tally" ? [{ label: "WhatsApp", value: panelProposal.partyPhone || "No number on file" }] : []),
           ]}
           narration={panelProposal.narration}
           onClose={() => setPanelId("")}
-        />
+        >
+          {canCreateInTally(panelProposal) && tallyCompanyVerified ? (
+            <button
+              className="h-10 flex-1 rounded-[10px] bg-[#1c1917] px-4 text-[13px] font-semibold text-white hover:bg-[#292524]"
+              onClick={() => {
+                const id = panelProposal.id;
+                setPanelId("");
+                setReviewChecked(false);
+                setReviewTarget({ kind: "one", id });
+              }}
+              type="button"
+            >
+              Review &amp; create debit note
+            </button>
+          ) : null}
+        </InvoicePanel>
       ) : null}
     </div>
   );
 }
 
-function ReviewBlock({ title, children }: { title: string; children: ReactNode }) {
-  return (
-    <section className="mt-5">
-      <h4 className="mb-2 text-[10px] font-bold uppercase tracking-wider text-slate-400">{title}</h4>
-      <div className="divide-y divide-[#ece6dc] rounded-xl border border-[#e5ddd0] bg-white">{children}</div>
-    </section>
-  );
+function cdRateBadge(proposal: DebitNoteProposal) {
+  const kind = discountType(proposal);
+  return kind === "advance" ? "1.5% Advance RTGS" : kind === "same_day" ? "1% Same-day RTGS" : "Cash discount";
 }
 
-function ReviewRow({ label, value, bold }: { label: string; value: string; bold?: boolean }) {
-  return (
-    <div className={`flex items-start justify-between gap-4 px-4 py-2.5 text-xs ${bold ? "font-bold text-[#1a1a1a]" : "font-medium text-slate-600"}`}>
-      <span className="min-w-0 break-words">{label}</span>
-      <span className="shrink-0 tabular-nums text-right">{value}</span>
-    </div>
-  );
+function cdWhySentence(proposal: DebitNoteProposal) {
+  const kindWord = discountType(proposal) === "advance" ? "advance" : discountType(proposal) === "same_day" ? "same-day" : "discount";
+  const deadline = proposal.discountDeadline ? formatDate(proposal.discountDeadline) : "the agreed";
+  const pending = proposal.pendingAmount ?? 0;
+  if (proposal.receiptDate) {
+    if (pending <= 0.005) {
+      return `Paid in full on ${formatDate(proposal.receiptDate)} — missed the ${deadline} ${kindWord} deadline.`;
+    }
+    const receivedText = typeof proposal.amountReceived === "number" && proposal.amountReceived > 0
+      ? `Paid ${formatExactMoney(proposal.amountReceived)} on ${formatDate(proposal.receiptDate)}`
+      : `Partial payment on ${formatDate(proposal.receiptDate)}`;
+    return `${receivedText} — missed the ${deadline} ${kindWord} deadline.`;
+  }
+  return `Unpaid past the ${deadline} ${kindWord} deadline.`;
 }
 
 // The last look before something is written to Tally: the working, then a tick box.
 function bulkBusyTitle(status: Record<string, "waiting" | "creating" | "done" | "failed">, total: number) {
   const values = Object.values(status);
-  if (values.length === 0) return "Debit notes to create";
+  if (values.length === 0) return "Verify the customers below before posting to Tally.";
   const done = values.filter((value) => value === "done").length;
-  if (values.includes("failed")) return `${done} of ${total} created. Stopped at the first one that failed`;
-  return done === total ? "All created" : `Creating in Tally: ${done} of ${total} done`;
+  if (values.includes("failed")) return `${done} of ${total} created. Stopped at the first failure.`;
+  return done === total ? "All created in Tally." : `Creating in Tally: ${done} of ${total} done`;
 }
 
 function ReviewDrawer({
-  title, subtitle, tag, label, total, children, checked, onCheck, onClose, onConfirm, confirmLabel, confirmDisabled, busy,
+  title, subtitle, checkLabel, children, checked, onCheck, onClose, onConfirm, confirmLabel, confirmDisabled, busy,
 }: {
-  title: string; subtitle: string; tag?: string; label?: string; total: number; children: ReactNode; checked: boolean;
+  title: string; subtitle: string; checkLabel: string; children: ReactNode; checked: boolean;
   onCheck: (value: boolean) => void; onClose: () => void; onConfirm: () => void;
   confirmLabel: string; confirmDisabled: boolean; busy: boolean;
 }) {
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/30" onClick={busy ? undefined : onClose} role="presentation">
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/25 backdrop-blur-[1px]" onClick={busy ? undefined : onClose} role="presentation">
       <aside
         aria-label="Review debit note"
-        className="flex h-full w-full max-w-[460px] flex-col bg-[#f7f5f1] shadow-2xl"
+        className="flex h-full w-full max-w-[430px] flex-col bg-white shadow-[-18px_0_48px_rgba(24,20,16,0.12)]"
         onClick={(event) => event.stopPropagation()}
       >
-        <header className="flex items-start justify-between gap-3 border-b border-[#e5ddd0] bg-white px-5 py-4">
+        <header className="flex items-start justify-between gap-3 px-6 pb-4 pt-5">
           <div className="min-w-0">
-            <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Review debit note</div>
-            <h3 className="mt-1 truncate text-base font-bold text-[#1a1a1a]">{title}</h3>
-            <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>
+            <h3 className="break-words text-[16.5px] font-semibold leading-snug tracking-[-0.015em] text-[#1c1917]">{title}</h3>
+            <p className="mt-0.5 text-[12.5px] text-[#78716c]">{subtitle}</p>
           </div>
-          <button aria-label="Close" className="rounded-lg px-2 text-xl leading-none text-slate-400 hover:bg-[#f3eee8] disabled:opacity-30" disabled={busy} onClick={onClose} type="button">×</button>
+          <button
+            aria-label="Close"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[#f5f4f0] text-lg leading-none text-[#57534e] hover:bg-[#eae8e1] disabled:opacity-30"
+            disabled={busy}
+            onClick={onClose}
+            type="button"
+          >
+            ×
+          </button>
         </header>
-        <div className="flex-1 overflow-y-auto px-5 pb-6 pt-5">
-          <div className="flex items-center justify-between rounded-2xl bg-[#2d2d2d] px-5 py-4 text-white">
-            <div>
-              <div className="text-[11px] font-medium text-white/70">{label ?? "Debit note to create"}</div>
-              <div className="mt-1 text-2xl font-bold tabular-nums">+{formatMoney(total)}</div>
-            </div>
-            {tag ? <span className="rounded-full border border-white/30 px-3 py-1 text-[11px] font-semibold">{tag}</span> : null}
-          </div>
+        <div className="flex-1 overflow-y-auto px-6 pb-6 pt-1">
           {children}
         </div>
-        <footer className="border-t border-[#e5ddd0] bg-white px-5 py-4">
-          <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-700">
-            <input checked={checked} className="h-4 w-4 rounded border-[#d6cabb] text-[#2d2d2d]" disabled={busy} onChange={(event) => onCheck(event.target.checked)} type="checkbox" />
-            I checked the invoice and debit note amount.
+        <footer className="border-t border-[#efede7] bg-white px-6 py-4">
+          <label className="flex cursor-pointer items-center gap-2.5 text-[12.5px] text-[#44403c]">
+            <input checked={checked} className="h-4 w-4 rounded border-[#d6d3cd] accent-[#1c1917]" disabled={busy} onChange={(event) => onCheck(event.target.checked)} type="checkbox" />
+            {checkLabel}
           </label>
-          {confirmDisabled ? <p className="mt-2 text-[11px] font-semibold text-amber-700">Open the selected company in Tally first.</p> : null}
-          <div className="mt-3 flex justify-end gap-2">
-            <button className="h-9 rounded-xl border border-[#e5ddd0] bg-white px-4 text-xs font-bold text-[#5a5046] hover:bg-[#faf8f4] disabled:opacity-40" disabled={busy} onClick={onClose} type="button">Cancel</button>
+          {confirmDisabled ? <p className="mt-2 text-[11.5px] font-medium text-amber-700">Open the selected company in Tally first.</p> : null}
+          <div className="mt-3.5 flex items-center gap-3">
+            <button className="px-1 py-2 text-[13px] font-medium text-[#78716c] hover:text-[#1c1917] disabled:opacity-40" disabled={busy} onClick={onClose} type="button">Cancel</button>
             <button
-              className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-[#2d2d2d] px-4 text-xs font-bold text-white shadow-sm hover:bg-[#1a1a1a] disabled:cursor-not-allowed disabled:opacity-40"
+              className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 rounded-[10px] bg-[#1c1917] px-4 text-[13px] font-semibold text-white hover:bg-[#292524] disabled:cursor-not-allowed disabled:opacity-35"
               disabled={!checked || confirmDisabled || busy}
               onClick={onConfirm}
               type="button"
@@ -1889,10 +2039,9 @@ function ReviewDrawer({
 function panelStatus(proposal: DebitNoteProposal): { label: string; tone: "bad" | "warn" | "ok" | "quiet" } {
   if (proposal.lastError) return { label: "Tally action failed", tone: "bad" };
   if (isCreatedDebitNote(proposal)) return { label: "Debit note created", tone: "ok" };
-  const late = daysPast(proposal.discountDeadline);
   if (proposal.issueType === "invoice_unpaid") return { label: "Unpaid after the discount date", tone: "bad" };
   if (proposal.issueType === "partial_unpaid") return { label: "Part paid", tone: "warn" };
-  return { label: late ? "Paid " + late + " day" + (late === 1 ? "" : "s") + " late" : "Paid late", tone: "warn" };
+  return { label: "Late short payment", tone: "warn" };
 }
 
 // Dates in the order they happened. A payment after the discount deadline is flagged.
@@ -1902,7 +2051,7 @@ function panelDates(proposal: DebitNoteProposal): PanelDate[] {
   const paidLate = Boolean(received && deadline && received.slice(0, 10) > deadline.slice(0, 10));
   const list: PanelDate[] = [
     { label: "Invoice date", date: proposal.linkedInvoiceDate },
-    { label: "Discount allowed until", date: deadline, tone: received ? (paidLate ? "bad" : "ok") : "warn", note: received ? (paidLate ? "Payment came after this date" : "Paid in time") : "Passed without full payment" },
+    { label: "Discount allowed until", date: deadline, tone: proposal.issueType === "partial_unpaid" ? "warn" : received ? (paidLate ? "bad" : "ok") : "warn", note: proposal.issueType === "partial_unpaid" ? "Part paid" : received ? (paidLate ? "Paid late" : "Paid in time") : "Full payment missing" },
   ];
   if (received) list.push({ label: "Payment received", date: received, tone: paidLate ? "bad" : "ok" });
   if (proposal.tallyVoucherDate) list.push({ label: "Debit note dated", date: proposal.tallyVoucherDate });

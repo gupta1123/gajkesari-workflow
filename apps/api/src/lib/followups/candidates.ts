@@ -1,5 +1,5 @@
 import { derivePaymentFollowUpTiming, sortByFollowUpPriority } from "./payment-follow-up.ts";
-import { classifyPaymentNarration } from "./payment-terms.ts";
+import { classifyPaymentNarration, isNonSalesVoucher } from "./payment-terms.ts";
 
 /** Each live read covers a handful of customers so Tally is never asked for a full export. */
 export const MAX_LEDGERS_PER_READ = 10;
@@ -7,6 +7,7 @@ export const MAX_SCOPE_LEDGERS = 200;
 
 export type LiveBill = {
   kind?: string;
+  sourceVoucherType?: string | null;
   referenceName?: string;
   voucherNumber?: string;
   invoiceDate?: string | null;
@@ -61,7 +62,7 @@ export function buildFollowUpCandidates(
   const rows: Array<FollowUpCandidate & { partyLedgerName: string; outstandingAmount: number }> = [];
   for (const [customer, bucket] of Object.entries(byLedger)) {
     for (const bill of bucket?.openBills ?? []) {
-      if (bill.kind && bill.kind !== "bill") continue;
+      if ((bill.kind && bill.kind !== "bill") || isNonSalesVoucher(bill.sourceVoucherType)) continue;
       const pending = bill.pendingAmount;
       const invoice = String(bill.referenceName || bill.voucherNumber || "").trim();
       if (!invoice || typeof pending !== "number" || !Number.isFinite(pending) || pending <= 0.005) continue;

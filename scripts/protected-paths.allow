@@ -4,3 +4,7 @@ apps/tally-bridge/src/bridge.mjs
 # The API and SQL allowlists add two device support operations and retain existing command types.
 apps/api/src/lib/tally/commands.ts
 supabase/migrations/20261120092730_connector_support_commands.sql
+# Shared live-channel and browser-scope helpers: collections RPC + WS timeout/error isolation; bank paths untouched.
+apps/api/src/lib/tally/browser-scope.ts
+apps/cash-discount-gateway/src/server.mjs
+apps/gajkesari-web/src/lib/cash-discount-live.ts

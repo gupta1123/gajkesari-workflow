@@ -1,4 +1,4 @@
-import { createClient } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 function requireEnv(name: string, value?: string) {
   if (!value) {
@@ -6,6 +6,9 @@ function requireEnv(name: string, value?: string) {
   }
   return value;
 }
+
+let cachedClient: SupabaseClient | null = null;
+let cachedKey = "";
 
 export function createSupabaseAdminClient() {
   const supabaseUrl = requireEnv(
@@ -16,11 +19,17 @@ export function createSupabaseAdminClient() {
     "SUPABASE_SERVICE_ROLE_KEY",
     process.env.SUPABASE_SERVICE_ROLE_KEY
   );
+  const key = `${supabaseUrl}|${serviceRoleKey}`;
+  if (cachedClient && cachedKey === key) {
+    return cachedClient;
+  }
 
-  return createClient(supabaseUrl, serviceRoleKey, {
+  cachedClient = createClient(supabaseUrl, serviceRoleKey, {
     auth: {
       autoRefreshToken: false,
       persistSession: false,
     },
   });
+  cachedKey = key;
+  return cachedClient;
 }

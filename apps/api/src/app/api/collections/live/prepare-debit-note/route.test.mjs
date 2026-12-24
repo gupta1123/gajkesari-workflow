@@ -27,7 +27,13 @@ test("live preview does not enqueue and repeated create requests share one scope
     };
     return q;
   }};
+  const settlementCheck = {verified:true, credits:0, reason:null};
   const mocks = {
+    "@/lib/followups/live-read":{readReminderBills:async(_request, scope, party, purpose)=>{
+      assert.equal(purpose,"cd_balances");assert.equal(party,"Buyer");
+      assert.equal(scope.companyDatasetId,target.companyDatasetId);
+      return {byLedger:{Buyer:{settlementCheck}}};
+    }},
     "@/lib/api/cors":{jsonWithCors:(_req,body,init)=>Response.json(body,init)},
     "@/lib/api/request-auth":{requireRequestUser:async()=>({id:"owner"})},
     "@/lib/supabase/admin":{createSupabaseAdminClient:()=>client},
@@ -50,6 +56,12 @@ test("live preview does not enqueue and repeated create requests share one scope
     body:JSON.stringify({queue,connectionId:"pc",companyName:"Company",proposal:{partyLedgerName:"Buyer",
       linkedInvoiceNumber:"INV/1"},scan:{openBillsResult:{}}})}));
   assert.equal((await call(false)).status,200);assert.equal(commands.size,0);
+  settlementCheck.credits=10;
+  assert.equal((await call(true)).status,409);assert.equal(commands.size,0);
+  settlementCheck.credits=0;
+  settlementCheck.verified=false;
+  assert.equal((await call(true)).status,409);assert.equal(commands.size,0);
+  settlementCheck.verified=true;
   const responses=await Promise.all([call(true),call(true)]);
   assert.deepEqual(responses.map(r=>r.status).sort(),[200,409]);assert.equal(commands.size,1);
   target.companyDatasetId="other-dataset";
