@@ -182,3 +182,37 @@ test("the live channel reconnects by itself when the server restarts", { timeout
   await secondSession.promise;
   assert.equal(sessions, 2);
 });
+
+test("external web scan metadata persists across restarts with hasSnapshot false", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gajkesari-ext-check-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const company = { companyName: "Example", guid: "ext-guid", financialYear: "2026-27", tallyUrl: "http://127.0.0.1:9000" };
+  const makeDues = () => createCustomerDues({
+    dir,
+    normalizeLedger: (name) => name.toLowerCase(),
+    today: () => "2026-12-25",
+    readActiveCompany: async () => company,
+    readCounters: async () => ({ companyGuid: company.guid, altVchId: 1, altMstId: 1 }),
+    scan: async () => ({ byLedger: {} }),
+  });
+
+  const first = makeDues();
+  assert.equal(first.status(company).status, "not_prepared");
+  assert.equal(first.status(company).hasSnapshot, false);
+
+  first.recordExternalCheck(company, { checkedAt: "2026-12-25T10:00:00.000Z", customers: 6049, openBills: 11200 });
+  const afterRecord = first.status(company);
+  assert.equal(afterRecord.status, "prepared");
+  assert.equal(afterRecord.hasSnapshot, false);
+  assert.equal(afterRecord.customers, 6049);
+  assert.equal(afterRecord.openBills, 11200);
+
+  // Simulate Windows / connector restart: a fresh instance must reload last-check.json.
+  const restarted = makeDues();
+  const afterRestart = restarted.status(company);
+  assert.equal(afterRestart.status, "prepared");
+  assert.equal(afterRestart.hasSnapshot, false);
+  assert.equal(afterRestart.checkedAt, "2026-12-25T10:00:00.000Z");
+  assert.equal(afterRestart.customers, 6049);
+  assert.equal(afterRestart.openBills, 11200);
+});

@@ -19,3 +19,9 @@ export function writeCompaniesCache<T>(companies: T[], selectedCompanyId: string
     window.localStorage.setItem(KEY, JSON.stringify({ companies, selectedCompanyId }));
   } catch { /* storage blocked: the page still works, just without the head start */ }
 }
+
+export function clearCompaniesCache() {
+  try {
+    window.localStorage.removeItem(KEY);
+  } catch { /* ignore */ }
+}

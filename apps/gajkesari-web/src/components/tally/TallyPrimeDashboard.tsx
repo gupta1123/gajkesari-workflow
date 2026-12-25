@@ -1,6 +1,8 @@
 "use client";
 
 import { tallyBrowserStorage } from "@/lib/tally-browser-storage";
+import { clearCompaniesCache } from "@/lib/company-cache";
+import { clearLiveDashboardCache } from "@/lib/cash-discount-live-dashboard";
 
 
 import Image from "next/image";
@@ -596,6 +598,8 @@ export function TallyPrimeDashboard({ initialView = "home" }: TallyPrimeDashboar
         SELECTED_CONNECTION_STORAGE_KEY,
         payload.connection.id,
       );
+      clearCompaniesCache();
+      clearLiveDashboardCache();
       tallyBrowserStorage.removeItem(
         `${EXPECTED_MACHINE_STORAGE_PREFIX}${payload.connection.id}`,
       );

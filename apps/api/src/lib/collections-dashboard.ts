@@ -310,6 +310,7 @@ export function serializePaymentFollowUp(params: {
     followUpStatus,
     paymentCategory: params.analysis.paymentCategory,
     ageBasis: timing.ageBasis, ageDays: timing.ageDays, ageLabel: timing.ageLabel, dueDate: timing.dueDate,
+    dueDateSource: timing.dueDateSource, dueDateReason: timing.dueDateReason,
     title: needsReview ? 'Invoice evidence needs review' : 'Payment pending',
     nextAction: needsReview ? 'Confirm invoice dates, terms and allocations in Tally before scheduling reminders.' : 'Follow up for ₹' + formatInr(outstandingAmount) + '. ' + timing.ageLabel + '.',
     partyLedgerName: params.ledgerName, partyGstin: params.ledger?.gstin ?? null,

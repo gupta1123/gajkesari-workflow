@@ -8,6 +8,7 @@ import { CreditSuggestions } from "./SettlementReview";
 
 type Invoice = {
   reference: string; outstanding: number; date: string | null; dueDate?: string | null;
+  dueDateReason?: string | null; dueDateSource?: string | null;
   age: number | null; terms: string; narration: string | null; phone: string; email?: string | null; tracking: string;
 };
 type Props = {
@@ -327,10 +328,19 @@ export function FollowUpDrawer({ name, invoice, balance, checked, busy, error, c
                   <h3>Payment dates &amp; terms</h3>
                   <div className="fd-dates">
                     <div>Invoice date<b>{fmtDate(invoice.date)}</b></div>
-                    <div>Tally due date<b>{fmtDate(entry?.tallyDueDate)}</b></div>
-                    <div>Follow-up due<b>{fmtDate(invoice.dueDate)}</b></div>
+                    <div>Due date<b>{fmtDate(invoice.dueDate)}</b></div>
                   </div>
-                  {invoice.terms && <p className="fd-subnote">Terms: {invoice.terms}</p>}
+                  {(invoice.dueDateReason || invoice.terms) && (
+                    <p className="fd-subnote">
+                      {invoice.terms}
+                      {invoice.dueDateReason && !invoice.dueDateReason.toLowerCase().startsWith(invoice.terms.toLowerCase())
+                        ? ` · ${invoice.dueDateReason}`
+                        : ""}
+                    </p>
+                  )}
+                  {entry?.tallyDueDate && invoice.date && entry.tallyDueDate > invoice.date && entry.tallyDueDate !== invoice.dueDate && (
+                    <p className="fd-subnote">Tally bill due date: {fmtDate(entry.tallyDueDate)}</p>
+                  )}
                   {!history && <p className="fd-note">Original voucher details unavailable. Check this bill in Tally.</p>}
                   {history && !history.single && <p className="fd-note">Part of a larger voucher; only this reference’s share is shown.</p>}
                   {history && history.difference !== 0 && (

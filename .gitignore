@@ -54,3 +54,6 @@ yarn-error.log*
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# Local dev fallback for Payment Follow-up term settings
+.local-followup-payment-terms.json

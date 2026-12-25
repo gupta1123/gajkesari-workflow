@@ -1,6 +1,18 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
-import { checkDiscountBeforeImport, reconcileFollowupBalances } from "./bridge.mjs";
+import { closeEvidenceStores } from "./company-evidence-store.mjs";
+import {
+  checkDiscountBeforeImport,
+  parseFollowupBillsXml,
+  parseFollowupEvidenceVoucher,
+  parseFollowupLedgersXml,
+  prepareFollowupRawSnapshot,
+  readFollowupBalances,
+  reconcileFollowupBalances,
+} from "./bridge.mjs";
 
 const bill = (ref, amount, type, advance = false) =>
   `<BILL NAME="${ref}"><PARENT>A</PARENT><CLOSINGBALANCE>${amount}</CLOSINGBALANCE>
@@ -191,4 +203,145 @@ test("older approvals recheck unallocated credits before posting", async () => {
   const payload = { companyName: "Test", partyLedgerName: "A", linkedInvoiceNumber: "I", linkedInvoiceDate: "2026-10-23" };
   const readBalances = async () => ({ byLedger: { A: cd(-75, bill("I",-100,"Sales"),[sale("I",100),receipt(25)]) } });
   await assert.rejects(checkDiscountBeforeImport("",company,payload,{readBalances}),/unapplied credits/);
+});
+
+test("pre-parsed compact vouchers, bills, and ledgers match raw XML reconciliation identically", () => {
+  const rawLedgers = `<LEDGER NAME="A"><CLOSINGBALANCE>-75</CLOSINGBALANCE><OPENINGBALANCE>25</OPENINGBALANCE><BILLALLOCATIONS.LIST><NAME>OLD-ADV</NAME><OPENINGBALANCE>25</OPENINGBALANCE></BILLALLOCATIONS.LIST></LEDGER>`;
+  const rawBills = bill("I", -100, "Sales") + bill("OLD-ADV", 25, "Receipt", true);
+  const rawVouchers = [
+    sale("I", 100, [], "20261001"),
+    receipt(25, 0),
+    `<VOUCHER><VOUCHERTYPENAME>Sales</VOUCHERTYPENAME><ISCANCELLED>Yes</ISCANCELLED><ALLLEDGERENTRIES.LIST><LEDGERNAME>A</LEDGERNAME><AMOUNT>-999</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER>`,
+  ];
+  const parsedLedgers = parseFollowupLedgersXml(rawLedgers);
+  const parsedBills = parseFollowupBillsXml(rawBills);
+  const parsedVouchers = rawVouchers.map(parseFollowupEvidenceVoucher);
+
+  assert.deepEqual(
+    reconcileFollowupBalances(["A"], parsedBills, parsedLedgers, parsedVouchers, { start: "2026-04-01" }),
+    reconcileFollowupBalances(["A"], rawBills, rawLedgers, rawVouchers, { start: "2026-04-01" })
+  );
+  assert.deepEqual(
+    reconcileFollowupBalances(["A"], parsedBills, parsedLedgers, parsedVouchers, { start: "2026-04-01", cd: true }),
+    reconcileFollowupBalances(["A"], rawBills, rawLedgers, rawVouchers, { start: "2026-04-01", cd: true })
+  );
+});
+
+test("prepareFollowupRawSnapshot warms readFollowupBalances and auto-retries on mid-scan Tally edits", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gk-perf-followup-"));
+  t.after(() => { closeEvidenceStores(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const company = { companyName: "Huge Co", guid: "huge-guid-1", financialYear: "2026-27" };
+  let altVchId = 10;
+  let billReads = 0;
+  let ledgerReads = 0;
+  let voucherReads = 0;
+  let injectedEdit = false;
+
+  const exportCollection = async (_url, opts) => {
+    if (opts.tallyType === "Company") {
+      return `<ENVELOPE><COLLECTION><COMPANY NAME="Huge Co"><GUID>huge-guid-1</GUID><ALTVCHID>${altVchId}</ALTVCHID><ALTMSTID>2</ALTMSTID></COMPANY></COLLECTION></ENVELOPE>`;
+    }
+    if (opts.tallyType === "Bill") {
+      billReads += 1;
+      if (!injectedEdit) {
+        injectedEdit = true;
+        altVchId = 11; // Simulate an accountant saving a voucher right during Bill export!
+      }
+      return `<ENVELOPE><COLLECTION>${bill("INV-1", -100, "Sales")}</COLLECTION></ENVELOPE>`;
+    }
+    if (opts.tallyType === "Ledger") {
+      ledgerReads += 1;
+      return `<ENVELOPE><COLLECTION><LEDGER NAME="A"><CLOSINGBALANCE>-100</CLOSINGBALANCE></LEDGER></COLLECTION></ENVELOPE>`;
+    }
+    if (opts.tallyType === "Voucher") {
+      voucherReads += 1;
+      // Only return voucher in the April or delta read
+      if (opts.filterNames?.length || opts.dateFrom === "2026-04-01") {
+        return `<ENVELOPE><COLLECTION><VOUCHER><MASTERID>1</MASTERID><ALTERID>${altVchId}</ALTERID><DATE>20260405</DATE><VOUCHERTYPENAME>Sales</VOUCHERTYPENAME><VOUCHERNUMBER>INV-1</VOUCHERNUMBER><NARRATION>RTGS</NARRATION><ALLLEDGERENTRIES.LIST><LEDGERNAME>A</LEDGERNAME><ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE><AMOUNT>-100</AMOUNT><BILLALLOCATIONS.LIST><NAME>INV-1</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-100</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST><ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE><AMOUNT>100</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER></COLLECTION></ENVELOPE>`;
+      }
+      return `<ENVELOPE><COLLECTION></COLLECTION></ENVELOPE>`;
+    }
+    throw new Error("Unexpected tallyType: " + opts.tallyType);
+  };
+
+  // Pre-warm via prepareFollowupRawSnapshot (same path Customer Dues uses)
+  const snap = await prepareFollowupRawSnapshot("http://127.0.0.1:9000", company, {
+    asOfDate: "2026-04-10",
+    cacheDir: dir,
+    exportCollection,
+    useSnapshotCache: true,
+  });
+  assert.equal(billReads, 2); // Attempt 1 saw altVchId move 10->11, attempt 2 succeeded!
+  assert.equal(ledgerReads, 2);
+  assert.equal(snap.counters.altVchId, 11);
+
+  // Simulate connector restart / re-pair closing SQLite handles while raw snapshot stays warm
+  closeEvidenceStores();
+
+  // Now readFollowupBalances with the same cacheDir & unchanged counters -> ZERO Bill/Ledger/Voucher Tally reads!
+  const beforeBills = billReads;
+  const beforeLedgers = ledgerReads;
+  const beforeVouchers = voucherReads;
+  const res = await readFollowupBalances("http://127.0.0.1:9000", company, ["A"], {
+    asOfDate: "2026-04-10",
+    cacheDir: dir,
+    exportCollection,
+    useSnapshotCache: true,
+  });
+  assert.equal(billReads, beforeBills);
+  assert.equal(ledgerReads, beforeLedgers);
+  assert.equal(voucherReads, beforeVouchers);
+  assert.equal(res.queryDiagnostics.snapshotCache, "raw_hit");
+  assert.equal(res.byLedger.A.balance.verified, true);
+  assert.equal(res.byLedger.A.balance.net, 100);
+});
+
+test("adaptive chunk halving splits a timed-out voucher range and recovers cleanly", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gk-adaptive-split-"));
+  t.after(() => { closeEvidenceStores(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const company = { companyName: "Mega Co", guid: "mega-guid-1", financialYear: "2026-27" };
+  const rangesRequested = [];
+
+  const exportCollection = async (_url, opts) => {
+    if (opts.tallyType === "Company") {
+      return `<ENVELOPE><COLLECTION><COMPANY NAME="Mega Co"><GUID>mega-guid-1</GUID><ALTVCHID>5</ALTVCHID><ALTMSTID>1</ALTMSTID></COMPANY></COLLECTION></ENVELOPE>`;
+    }
+    if (opts.tallyType === "Bill") {
+      return `<ENVELOPE><COLLECTION>${bill("INV-9", -50, "Sales")}</COLLECTION></ENVELOPE>`;
+    }
+    if (opts.tallyType === "Ledger") {
+      return `<ENVELOPE><COLLECTION><LEDGER NAME="A"><CLOSINGBALANCE>-50</CLOSINGBALANCE></LEDGER></COLLECTION></ENVELOPE>`;
+    }
+    if (opts.tallyType === "Voucher") {
+      rangesRequested.push([opts.dateFrom, opts.dateTo]);
+      // Fail the full 10-day range with a timeout; succeed on the halved 5-day subranges!
+      if (opts.dateFrom === "2026-04-01" && opts.dateTo === "2026-04-10") {
+        throw new Error("Gajkesari Evidence Range 1 timed out after 120 seconds.");
+      }
+      if (opts.dateFrom === "2026-04-01" && opts.dateTo === "2026-04-05") {
+        return `<ENVELOPE><COLLECTION><VOUCHER><MASTERID>9</MASTERID><ALTERID>5</ALTERID><DATE>20260403</DATE><VOUCHERTYPENAME>Sales</VOUCHERTYPENAME><VOUCHERNUMBER>INV-9</VOUCHERNUMBER><ALLLEDGERENTRIES.LIST><LEDGERNAME>A</LEDGERNAME><AMOUNT>-50</AMOUNT><BILLALLOCATIONS.LIST><NAME>INV-9</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-50</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST></VOUCHER></COLLECTION></ENVELOPE>`;
+      }
+      return `<ENVELOPE><COLLECTION></COLLECTION></ENVELOPE>`;
+    }
+    throw new Error("Unexpected tallyType: " + opts.tallyType);
+  };
+
+  const snap = await prepareFollowupRawSnapshot("http://127.0.0.1:9000", company, {
+    asOfDate: "2026-04-10",
+    cacheDir: dir,
+    exportCollection,
+  });
+  assert.equal(snap.evidence.retrySplitCount, 1);
+  assert.deepEqual(rangesRequested, [
+    ["2026-04-01", "2026-04-10"],
+    ["2026-04-01", "2026-04-05"],
+    ["2026-04-06", "2026-04-10"],
+  ]);
+  const res = await readFollowupBalances("http://127.0.0.1:9000", company, ["A"], {
+    asOfDate: "2026-04-10",
+    cacheDir: dir,
+    exportCollection,
+  });
+  assert.equal(res.byLedger.A.balance.verified, true);
+  assert.equal(res.byLedger.A.balance.net, 50);
 });

@@ -9,7 +9,9 @@ import {
   type FollowupAttempt, type FollowupPipeline, type PipelineAction, type ReminderMessage, type ReminderStage,
 } from "@/lib/followups-client";
 import { FollowUpDrawer } from "./FollowUpDrawer";
-import { readCompaniesCache, writeCompaniesCache } from "@/lib/company-cache";
+import type { FollowupPaymentTermSettings } from "./FollowupPaymentTermSettings";
+import { clearCompaniesCache, readCompaniesCache, writeCompaniesCache } from "@/lib/company-cache";
+import { readPreferredTallyConnectionId } from "@/lib/tally-company-selection";
 import "./followups.css";
 
 type Company = { id: string; connectionId: string; companyName: string; financialYear: string };
@@ -29,13 +31,19 @@ type DueInvoice = {
   outstandingAmount: number;
   narration: string | null;
   dueDate?: string | null;
+  dueDateSource?: string | null;
+  dueDateReason?: string | null;
   amountReceived?: number | null;
   lastReceiptDate?: string | null;
   receipts?: Array<{ date: string | null; amount: number; voucherNumber: string | null; voucherType: string | null }>;
   partyEmail?: string | null;
 };
 const FOLLOWUPS_ANALYSE = "/api/collections/follow-ups/analyse";
-type FollowUpPayload = { balances: Record<string, CustomerBalance>; tabs?: { paymentFollowUps?: DueInvoice[] } };
+type FollowUpPayload = {
+  balances: Record<string, CustomerBalance>;
+  tabs?: { paymentFollowUps?: DueInvoice[] };
+  followupTermSettings?: FollowupPaymentTermSettings | null;
+};
 
 type Tab = "due" | "dues" | "pipelines" | "history";
 type Sort = "priority" | "most_overdue" | "highest" | "oldest" | "customer";
@@ -231,6 +239,7 @@ export function FollowUpPipelines() {
   const [phones, setPhones] = useState<Record<string, string>>({});
   const [template, setTemplate] = useState("");
   const [savedPlans, setSavedPlans] = useState<Array<{ id: string; name: string; stages: ReminderStage[] }>>([]);
+  const [termSettings, setTermSettings] = useState<FollowupPaymentTermSettings | null>(null);
   const [planId, setPlanId] = useState("");
   const [enrollBusy, setEnrollBusy] = useState(false);
   const [enrollError, setEnrollError] = useState("");
@@ -266,7 +275,10 @@ export function FollowUpPipelines() {
   useEffect(() => {
     // Start from the last known company so the scan can begin straight away,
     // then confirm the list. Reminders and plans load alongside, not after.
-    const cached = readCompaniesCache<Company>();
+    const rawCached = readCompaniesCache<Company>();
+    const preferredConn = readPreferredTallyConnectionId();
+    const cached = rawCached && (!preferredConn || rawCached.companies[0]?.connectionId === preferredConn) ? rawCached : null;
+    if (rawCached && !cached) clearCompaniesCache();
     if (cached) { setCompanies(cached.companies); setCompanyId(cached.selectedCompanyId); }
     const plansLoaded = apiFetch("/api/settings/payment-reminders", { cache: "no-store" })
       .then(async (response) => { if (response.ok) setSavedPlans((await response.json()).plans ?? []); })
@@ -352,6 +364,7 @@ export function FollowUpPipelines() {
       if (current !== scanId.current || controller.signal.aborted) return;
       setBalances(payload.balances);
       setDue(payload.tabs?.paymentFollowUps ?? []);
+      setTermSettings(payload.followupTermSettings ?? null);
       setScannedAt(new Date());
       setSelected(new Set());
       setPage(1);
@@ -577,11 +590,24 @@ export function FollowUpPipelines() {
 
   const say = (tone: "ok" | "warn" | "err", text: string) => setNotice({ tone, text });
 
+  const defaultPlanForInvoices = (invoices: DueInvoice[]) => {
+    if (!termSettings || !invoices.length) return "";
+    const categories = new Set(
+      invoices.map((row) => row.paymentCategory ?? "regular_credit")
+    );
+    if (categories.size !== 1) return "";
+    const [only] = [...categories];
+    const configured = termSettings[only]?.defaultPlanId ?? "";
+    return configured && savedPlans.some((p) => p.id === configured) ? configured : "";
+  };
+
   const openEnroll = (ids: string[], once: boolean) => {
     const chosen = due.filter((row) => ids.includes(row.id) && !pipelineFor(row) && !balances[row.partyLedgerName]?.hold);
     if (!chosen.length) return say("warn", "No ready invoices selected — held or active invoices are skipped.");
     setPhones(Object.fromEntries(chosen.map((row) => [row.id, tenDigits(row.partyPhone)])));
     setTemplate((current) => current || messages[0]?.key || "");
+    const suggestedPlan = defaultPlanForInvoices(chosen);
+    if (suggestedPlan) setPlanId(suggestedPlan);
     setEnrolling({ ids: chosen.map((row) => row.id), once });
     setEnrollError("");
   };
@@ -592,6 +618,8 @@ export function FollowUpPipelines() {
     if (!chosen.length) return say("warn", "No ready customers selected — held or active customers are skipped.");
     setPhones(Object.fromEntries(chosen.map((group) => [group.name, group.phone])));
     setTemplate((current) => current || messages[0]?.key || "");
+    const suggestedPlan = defaultPlanForInvoices(chosen.flatMap((group) => group.invoices));
+    if (suggestedPlan) setPlanId(suggestedPlan);
     setEnrolling({ ids: chosen.map((group) => group.name), once, customers: true });
     setEnrollError("");
   };
@@ -854,9 +882,11 @@ export function FollowUpPipelines() {
 
         <div className="metaline">
           <span>
-            {company ? `FY ${company.financialYear}` : ""}
-            {scanning ? ` · ${scanLine || "Checking…"}` : scannedAt ? ` · Checked ${scannedAt.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}` : ""}
-            {scanInfo ? ` · ${scanInfo.label}: ${scanInfo.detail}` : ""}
+            {scanning
+              ? (scanLine || "Updating from Tally…")
+              : scannedAt
+                ? `Updated ${scannedAt.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}`
+                : ""}
           </span>
         </div>
 
@@ -1260,7 +1290,8 @@ export function FollowUpPipelines() {
             close={() => { setBalanceName(""); setBillId(""); }}
             invoice={billRow ? {
               reference: billRow.linkedInvoiceNumber ?? "Invoice", date: billRow.linkedInvoiceDate,
-              outstanding: billRow.outstandingAmount, dueDate: billRow.dueDate, age: billRow.ageDays,
+              outstanding: billRow.outstandingAmount, dueDate: billRow.dueDate,
+              dueDateSource: billRow.dueDateSource, dueDateReason: billRow.dueDateReason, age: billRow.ageDays,
               terms: KIND_LABEL[kindOf(billRow)], narration: billRow.narration,
               phone: tenDigits(billRow.partyPhone) ? maskPhone(`91${tenDigits(billRow.partyPhone)}`) : "No number on file",
               email: billRow.partyEmail, tracking: pipelineFor(billRow) ? STATUS_LABEL[pipelineFor(billRow)!.status] : "Not started",

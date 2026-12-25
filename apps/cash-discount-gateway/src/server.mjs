@@ -8,7 +8,7 @@ let apiBaseUrl = (process.env.CASH_DISCOUNT_API_BASE_URL || "http://localhost:30
 const AUTH_TIMEOUT_MS = 10_000;
 const API_OPERATION_TIMEOUT_MS = 60_000;
 const REQUEST_TIMEOUT_MS = 4 * 60_000;
-const MAX_MESSAGE_BYTES = 30 * 1024 * 1024;
+const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 const CONNECTOR_RECONNECT_WAIT_MS = 25_000;
 
 const metadata = new WeakMap();

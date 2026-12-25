@@ -6,6 +6,7 @@ import { runCashDiscountLiveRequest } from "@/lib/cash-discount-live";
 import { clearLiveDashboardCache } from "@/lib/cash-discount-live-dashboard";
 import { resolveScopedLedgers, type ScopeMaster } from "@/lib/cash-discount-scope-ledgers";
 import { resolveTallyConnectionId } from "@/lib/resolve-tally-connection";
+import { FollowupPaymentTermSettingsPanel } from "./FollowupPaymentTermSettings";
 import { PaymentReminderSettings } from "./PaymentReminderSettings";
 import "./followups.css";
 
@@ -429,7 +430,7 @@ export function CollectionsSettings({ initial = "customers" }: { initial?: Secti
   useEffect(() => { void load(); }, [load]);
 
   const company = companies.find((c) => c.id === companyId) ?? companies[0] ?? null;
-  const sections: Array<[Section, string]> = [["customers", "Customers"], ["reminders", "Payment reminders"], ["rules", "Cash discount rules"]];
+  const sections: Array<[Section, string]> = [["customers", "Customers"], ["reminders", "Payment reminders"], ["rules", "Payment terms & rules"]];
 
   return (
     <div className="fu">
@@ -437,7 +438,7 @@ export function CollectionsSettings({ initial = "customers" }: { initial?: Secti
         <header className="ph">
           <div className="ph-top">
             <div className="ph-title"><h1>Settings</h1></div>
-            {section === "customers" && companies.length > 1 && (
+            {(section === "customers" || section === "rules") && companies.length > 1 && (
               <div className="ph-actions">
                 <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "#6f655a" }}>
                   Company
@@ -457,7 +458,7 @@ export function CollectionsSettings({ initial = "customers" }: { initial?: Secti
           <div>
             {section === "customers" && (company ? <CustomerScope key={company.id} company={company} /> : <p className="empty">Connect a Tally company to choose customers.</p>)}
             {section === "reminders" && <PaymentReminderSettings />}
-            {section === "rules" && <CashDiscountRules />}
+            {section === "rules" && (company ? <FollowupPaymentTermSettingsPanel key={company.id} company={company} /> : <CashDiscountRules />)}
           </div>
         </div>
       </div>

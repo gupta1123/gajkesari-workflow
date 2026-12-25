@@ -11,6 +11,7 @@ import {
   type LiveCashDiscountLedger,
 } from "@/lib/cash-discount-live-analysis";
 import type { DebitNoteProposalRow } from "@/lib/collections";
+import type { FollowupTermTimingConfig } from "@/lib/payment-follow-up";
 
 export function buildLiveCashDiscountDashboard(params: {
   connectionId: string;
@@ -21,6 +22,7 @@ export function buildLiveCashDiscountDashboard(params: {
   connectionStatus: string | null;
   lastHeartbeatAt: string | null;
   followUps: boolean;
+  followupTermSettings?: FollowupTermTimingConfig | null;
 }) {
   const { scan, financialYear } = params;
   const openBillsResult = scan.openBillsResult && typeof scan.openBillsResult === "object"
@@ -45,6 +47,7 @@ export function buildLiveCashDiscountDashboard(params: {
     connectionStatus: params.connectionStatus,
     lastHeartbeatAt: params.lastHeartbeatAt,
     mode: params.followUps ? "followups" : "cd",
+    followupTermSettings: params.followupTermSettings ?? null,
   });
   // Follow-up access must not expose debit-note history.
   return params.followUps ? followUpsDashboard(dashboard) : { ...dashboard, scanSummary: scan.scanSummary ?? null };

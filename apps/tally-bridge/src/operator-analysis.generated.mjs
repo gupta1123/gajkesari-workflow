@@ -347,6 +347,12 @@ function serializeDebitNoteProposal(row) {
 }
 
 // apps/api/src/lib/payment-follow-up.ts
+var DEFAULT_FOLLOWUP_TERM_TIMING_CONFIG = {
+  regularCreditDueDateSource: "tally_or_default",
+  advance_rtgs: { dueDaysOffset: -1, graceDays: 0, defaultPlanId: null },
+  same_day_rtgs: { dueDaysOffset: 0, graceDays: 0, defaultPlanId: null },
+  regular_credit: { dueDaysOffset: 30, graceDays: 0, defaultPlanId: null }
+};
 function isCollectionOnlyPaymentFollowUp(row) {
   return Boolean(row);
 }
@@ -357,14 +363,17 @@ function validDateText(value) {
   if (!Number.isFinite(parsed)) return null;
   return new Date(parsed).toISOString().slice(0, 10) === dateText ? dateText : null;
 }
+function shiftDate(isoDate, days) {
+  return new Date(Date.parse(`${isoDate}T00:00:00.000Z`) + days * 864e5).toISOString().slice(0, 10);
+}
 function elapsedDays(fromDate, toDate) {
   return Math.floor(
     (Date.parse(`${toDate}T00:00:00.000Z`) - Date.parse(`${fromDate}T00:00:00.000Z`)) / 864e5
   );
 }
-function derivePaymentFollowUpTiming(bill, today) {
+function derivePaymentFollowUpTiming(bill, today, termSettings) {
   const currentDate = validDateText(today);
-  const dueDate = validDateText(bill.dueDate);
+  const tallyDueDate = validDateText(bill.dueDate);
   const invoiceDate = validDateText(bill.invoiceDate);
   if (!currentDate) {
     return {
@@ -372,30 +381,81 @@ function derivePaymentFollowUpTiming(bill, today) {
       ageBasis: "missing_dates",
       ageDays: null,
       ageLabel: "Current business date unavailable",
-      dueDate,
-      invoiceDate
+      dueDate: tallyDueDate,
+      invoiceDate,
+      dueDateSource: "missing",
+      dueDateReason: null
     };
   }
-  const requirement = collectionPaymentRequirement(bill.narration, invoiceDate);
-  if (requirement) {
-    const ageDays = elapsedDays(requirement.deadline, currentDate);
-    const shownDays = Math.max(ageDays, 0);
-    return {
-      eligible: ageDays > 0,
-      ageBasis: "due_date",
-      ageDays,
-      ageLabel: `${shownDays} day${shownDays === 1 ? "" : "s"} overdue`,
-      dueDate: requirement.deadline,
-      invoiceDate
-    };
+  const parsed = classifyPaymentNarration(bill.narration);
+  if (parsed.ambiguous || !invoiceDate) {
+    const requirement = collectionPaymentRequirement(bill.narration, invoiceDate);
+    if (!requirement) {
+      return {
+        eligible: true,
+        ageBasis: "missing_dates",
+        ageDays: null,
+        ageLabel: "Invoice date or payment terms need review",
+        dueDate: null,
+        invoiceDate,
+        dueDateSource: "missing",
+        dueDateReason: null
+      };
+    }
   }
+  const cfg = termSettings ?? DEFAULT_FOLLOWUP_TERM_TIMING_CONFIG;
+  const category = parsed.category ?? "regular_credit";
+  const rule = cfg[category];
+  const graceDays = Math.max(0, Math.round(rule?.graceDays ?? 0));
+  let deadline;
+  let dueDateSource;
+  let dueDateReason;
+  if (category === "advance_rtgs") {
+    const offset = Math.round(rule?.dueDaysOffset ?? -1);
+    deadline = shiftDate(invoiceDate, offset);
+    dueDateSource = "advance_rtgs";
+    dueDateReason = offset === -1 ? "Advance RTGS (1.5%)" : offset === 0 ? "Advance RTGS (due on invoice date)" : offset < 0 ? `Advance RTGS (${Math.abs(offset)} days before invoice)` : `Advance RTGS (${offset}-day term)`;
+  } else if (category === "same_day_rtgs") {
+    const offset = Math.round(rule?.dueDaysOffset ?? 0);
+    deadline = shiftDate(invoiceDate, offset);
+    dueDateSource = "same_day_rtgs";
+    dueDateReason = offset === 0 ? "Same day RTGS (1%)" : offset < 0 ? `Same day RTGS (${Math.abs(offset)} days before invoice)` : `Same day RTGS (${offset}-day term)`;
+  } else {
+    const defaultDays = Math.max(0, Math.round(rule?.dueDaysOffset ?? 30));
+    const sourceMode = cfg.regularCreditDueDateSource ?? "tally_or_default";
+    const hasTallyCreditPeriod = Boolean(tallyDueDate && tallyDueDate > invoiceDate);
+    if (sourceMode === "tally_or_default" && hasTallyCreditPeriod && tallyDueDate) {
+      const creditDays = elapsedDays(invoiceDate, tallyDueDate);
+      deadline = tallyDueDate;
+      dueDateSource = "tally";
+      dueDateReason = `${creditDays} day${creditDays === 1 ? "" : "s"} from Tally`;
+    } else if (sourceMode === "always_tally" && tallyDueDate) {
+      const creditDays = elapsedDays(invoiceDate, tallyDueDate);
+      deadline = tallyDueDate;
+      dueDateSource = "tally";
+      dueDateReason = creditDays === 0 ? "Due on invoice date (from Tally)" : `${creditDays} day${creditDays === 1 ? "" : "s"} from Tally`;
+    } else {
+      deadline = shiftDate(invoiceDate, defaultDays);
+      dueDateSource = "default";
+      dueDateReason = sourceMode === "tally_or_default" ? `${defaultDays}-day default (no credit days in Tally)` : `${defaultDays}-day default`;
+    }
+  }
+  if (graceDays > 0) {
+    dueDateReason = `${dueDateReason} \xB7 +${graceDays}d grace`;
+  }
+  const followUpAnchor = graceDays > 0 ? shiftDate(deadline, graceDays) : deadline;
+  const ageDays = elapsedDays(deadline, currentDate);
+  const eligible = elapsedDays(followUpAnchor, currentDate) > 0;
+  const shownDays = Math.max(ageDays, 0);
   return {
-    eligible: true,
-    ageBasis: "missing_dates",
-    ageDays: null,
-    ageLabel: "Invoice date or payment terms need review",
-    dueDate: null,
-    invoiceDate
+    eligible,
+    ageBasis: "due_date",
+    ageDays,
+    ageLabel: `${shownDays} day${shownDays === 1 ? "" : "s"} overdue`,
+    dueDate: deadline,
+    invoiceDate,
+    dueDateSource,
+    dueDateReason
   };
 }
 function sortPaymentFollowUpsByPriority(rows) {
@@ -618,6 +678,8 @@ function serializePaymentFollowUp(params) {
     ageDays: timing.ageDays,
     ageLabel: timing.ageLabel,
     dueDate: timing.dueDate,
+    dueDateSource: timing.dueDateSource,
+    dueDateReason: timing.dueDateReason,
     title: needsReview ? "Invoice evidence needs review" : "Payment pending",
     nextAction: needsReview ? "Confirm invoice dates, terms and allocations in Tally before scheduling reminders." : "Follow up for \u20B9" + formatInr(outstandingAmount) + ". " + timing.ageLabel + ".",
     partyLedgerName: params.ledgerName,
@@ -735,7 +797,7 @@ function analyseLiveCashDiscountSnapshot(params) {
   })) : [];
   const paymentFollowUps = includeFollowUps ? sortPaymentFollowUpsByPriority(narrationReviewRows.flatMap((row) => {
     if (toNumber(row.bill.pendingAmount) <= 5e-3) return [];
-    const timing = derivePaymentFollowUpTiming(row.bill, today);
+    const timing = derivePaymentFollowUpTiming(row.bill, today, params.followupTermSettings);
     if (!timing.eligible) return [];
     const serialized = serializePaymentFollowUp({
       bill: row.bill,
@@ -850,7 +912,8 @@ function buildLiveCashDiscountDashboard(params) {
     createdProposals,
     connectionStatus: params.connectionStatus,
     lastHeartbeatAt: params.lastHeartbeatAt,
-    mode: params.followUps ? "followups" : "cd"
+    mode: params.followUps ? "followups" : "cd",
+    followupTermSettings: params.followupTermSettings ?? null
   });
   return params.followUps ? followUpsDashboard(dashboard) : { ...dashboard, scanSummary: scan.scanSummary ?? null };
 }

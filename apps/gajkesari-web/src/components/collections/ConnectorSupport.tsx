@@ -74,12 +74,12 @@ export function ConnectorSupport({ connectionId, companyName, onReconnect }: {
   if (!capability?.allowed) return null;
   const button = "rounded-lg border bg-white px-3 py-1.5 font-medium disabled:opacity-50";
   return <details className="mb-4 rounded-xl border bg-white px-4 py-3 text-sm">
-    <summary className="cursor-pointer font-semibold">Connector support</summary>
-    <p className="my-2">Version {capability.version ?? "unknown"} &middot; Last reported heartbeat {time(capability.lastHeartbeatAt)}</p>
+    <summary className="cursor-pointer font-semibold">Connection troubleshooting</summary>
+    <p className="my-2 text-xs text-slate-600">Connector v{capability.version ?? "unknown"} &middot; Last seen {time(capability.lastHeartbeatAt)}</p>
     {capability.supported ? <div className="flex gap-2">
-      <button type="button" className={button} disabled={busy} onClick={() => void run(false)}>Diagnose</button>
-      <button type="button" className={button} disabled={busy} onClick={() => void run(true)}>Reconnect live channel</button>
-    </div> : <p>Install connector 0.1.96 or later to run support commands.</p>}
+      <button type="button" className={button} disabled={busy} onClick={() => void run(true)}>Reconnect</button>
+      <button type="button" className={button} disabled={busy} onClick={() => void run(false)}>Run check</button>
+    </div> : <p>Install connector 0.1.96 or later to run troubleshooting checks.</p>}
     <p role="status">{message}</p>
     {report && <dl className="mt-3 grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
       <dt>Checked</dt><dd>{time(report.checkedAt)}</dd>

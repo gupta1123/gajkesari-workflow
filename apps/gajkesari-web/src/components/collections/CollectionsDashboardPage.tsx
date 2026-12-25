@@ -3,7 +3,8 @@
 import { ConnectorSupport } from "./ConnectorSupport";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { InvoicePanel, type PanelDate } from "./InvoicePanel";
-import { readCompaniesCache, writeCompaniesCache } from "@/lib/company-cache";
+import { clearCompaniesCache, readCompaniesCache, writeCompaniesCache } from "@/lib/company-cache";
+import { readPreferredTallyConnectionId } from "@/lib/tally-company-selection";
 import {
   CheckCircle2,
   Loader2,
@@ -442,8 +443,8 @@ export function CollectionsDashboardPage() {
   const [whatsappSaveToTally, setWhatsappSaveToTally] = useState(true);
   const [whatsappDialogSending, setWhatsappDialogSending] = useState(false);
   const [message, setMessage] = useState<{ tone: "success" | "error" | "info"; text: string } | null>(null);
-  const [scanInfo, setScanInfo] = useState<ScanInfo | null>(null);
   const [scanProgress, setScanProgress] = useState<string | null>(null);
+  const [scannedAt, setScannedAt] = useState<Date | null>(null);
   const [panelId, setPanelId] = useState("");
   const [search, setSearch] = useState("");
   const [typeFilter, setTypeFilter] = useState<"all" | DiscountType>("all");
@@ -469,6 +470,7 @@ export function CollectionsDashboardPage() {
   );
 
   const loadSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const cachedCompanyIdRef = useRef<string>("");
   const lastLiveCheckConnectionRef = useRef<string>("");
@@ -476,19 +478,39 @@ export function CollectionsDashboardPage() {
   const loadCompanies = useCallback(async (fromCache = false, knownConnectionId?: string) => {
     const cached = fromCache ? readCompaniesCache<CompanyOption>() : null;
     if (cached) {
-      // Start from the last known company so the scan begins now; the fresh list replaces it when it arrives.
       const known = uniqueCompanyOptions(cached.companies);
       const cachedConnId = known.find((company) => company.id === cached.selectedCompanyId)?.connectionId ?? known[0]?.connectionId ?? "";
-      cachedCompanyIdRef.current = cached.selectedCompanyId;
-      setCompanies(known);
-      setSelectedCompanyId(cached.selectedCompanyId);
-      setSelectedConnectionId(cachedConnId);
-      void loadCompanies(false, cachedConnId).catch(() => undefined);
-      return known;
+      const preferredConnId = readPreferredTallyConnectionId();
+      // If the user paired a newer connection since this cache was written, discard the stale cache immediately.
+      if (preferredConnId && cachedConnId && preferredConnId !== cachedConnId) {
+        clearCompaniesCache();
+      } else {
+        // Start from the last known company so the scan begins now; the fresh list replaces it when it arrives.
+        cachedCompanyIdRef.current = cached.selectedCompanyId;
+        setCompanies(known);
+        setSelectedCompanyId(cached.selectedCompanyId);
+        setSelectedConnectionId(cachedConnId);
+        void loadCompanies(false, cachedConnId).catch(() => undefined);
+        return known;
+      }
     }
-    const connectorId = knownConnectionId || selectedConnectionId || (await resolveTallyConnectionId());
+    const fetchForConnection = async (connectorId: string) => {
+      const response = await apiFetch(`/api/tally/companies?connectionId=${encodeURIComponent(connectorId)}`, { cache: "no-store" });
+      return response;
+    };
+    let connectorId = knownConnectionId || selectedConnectionId || (await resolveTallyConnectionId());
     if (!connectorId) throw new Error("Connect a Tally connector first.");
-    const response = await apiFetch(`/api/tally/companies?connectionId=${encodeURIComponent(connectorId)}`, { cache: "no-store" });
+    let response = await fetchForConnection(connectorId);
+    // If the cached/remembered connectionId is stale (e.g., user re-paired on this PC),
+    // resolve the active paired connection owned by this browser and retry once.
+    if (!response.ok && (response.status === 401 || response.status === 403 || response.status === 404)) {
+      clearCompaniesCache();
+      const freshId = await resolveTallyConnectionId();
+      if (freshId && freshId !== connectorId) {
+        connectorId = freshId;
+        response = await fetchForConnection(connectorId);
+      }
+    }
     if (!response.ok) throw new Error(await readError(response));
     const payload = (await response.json()) as { companies?: CompanyOption[]; selectedCompanyId?: string | null };
     const nextCompanies = uniqueCompanyOptions(payload.companies ?? []);
@@ -505,7 +527,7 @@ export function CollectionsDashboardPage() {
         nextCompanies.find((company) => company.id === payload.selectedCompanyId) ??
         nextCompanies[0];
       if (selectedOption) return selectedOption.connectionId;
-      return nextCompanies.some((company) => company.connectionId === current) ? current : "";
+      return nextCompanies.some((company) => company.connectionId === current) ? current : connectorId;
     });
     return nextCompanies;
   }, [selectedCompanyId, selectedConnectionId]);
@@ -527,19 +549,23 @@ export function CollectionsDashboardPage() {
       if (CASH_DISCOUNT_LIVE && companyName) {
         // Show the last result for this company at once; Tally is re-read behind it.
         const previous = peekLiveDashboard<DashboardPayload>({ connectionId, companyName, financialYear });
-        if (previous) setDashboard(previous.payload);
-        setScanProgress("Starting...");
+        if (previous) {
+          setDashboard(previous.payload);
+          setScannedAt(new Date(previous.at));
+        }
+        setScanProgress("Updating from Tally…");
         try {
           const result = await loadLiveCashDiscountDashboard<DashboardPayload>({
             connectionId, companyName, financialYear,
             signal: controller.signal,
             onProgress: (msg) => { if (seq === loadSeqRef.current) setScanProgress(msg); },
-            onScanInfo: (info) => { if (seq === loadSeqRef.current) setScanInfo(info); },
           });
           if (seq !== loadSeqRef.current || controller.signal.aborted) return;
           setDashboard(result);
-          // An earlier load that failed (for example with a stale saved connection) is no longer true.
-          setMessage((current) => (current && current.text === loadErrorRef.current ? null : current));
+          setScannedAt(new Date());
+          // Clear any earlier load error once live Tally data succeeds.
+          loadErrorRef.current = "";
+          setMessage((current) => (current?.tone === "error" ? null : current));
         } catch (error) {
           if (seq !== loadSeqRef.current || controller.signal.aborted) return;
           if (error instanceof DOMException && error.name === "AbortError") return;
@@ -679,11 +705,14 @@ export function CollectionsDashboardPage() {
 
   const refreshAll = useCallback(
     async (options?: { quiet?: boolean; refreshTally?: boolean; fromCache?: boolean }) => {
+      const myRefreshSeq = ++refreshSeqRef.current;
+      const startLoadSeq = loadSeqRef.current;
       try {
         if (!options?.quiet) setLoading(true);
         setMessage(null);
         if (!options?.quiet && !options?.fromCache) setDashboard(null);
         const nextCompanies = await loadCompanies(options?.fromCache);
+        if (myRefreshSeq !== refreshSeqRef.current) return;
         const preferredId = selectedCompanyId || (options?.fromCache ? cachedCompanyIdRef.current : "");
         const company =
           nextCompanies.find((item) => item.id === preferredId) ??
@@ -704,19 +733,23 @@ export function CollectionsDashboardPage() {
           await refreshTallyOpenBills(connectionId, company?.companyName);
         }
         await Promise.all([liveCheck, loadDashboard(connectionId, company?.companyName, company?.financialYear ?? null)]);
+        if (myRefreshSeq !== refreshSeqRef.current) return;
         lastLoadedConnectionRef.current = loadKey;
       } catch (error) {
+        // Ignore stale failures if a newer refresh or connection switch already took over.
+        if (myRefreshSeq !== refreshSeqRef.current || loadSeqRef.current > startLoadSeq + 1) return;
         const text = error instanceof Error ? error.message : "Could not load Cash Discounts data.";
-        // The last company is saved in the browser. If its connection no longer exists
-        // (the connector was paired again), read the current list instead of showing an error.
-        if (options?.fromCache && /connection not found/i.test(text)) {
+        // The last company is saved in the browser. If its connection no longer belongs
+        // to this browser (e.g. re-paired), clear the cache and read the active connection.
+        if (options?.fromCache && /connection not found|pair this browser|local connector first|not paired|unauthorized/i.test(text)) {
+          clearCompaniesCache();
           void refreshAll({ quiet: true });
           return;
         }
         loadErrorRef.current = text;
         setMessage({ tone: "error", text });
       } finally {
-        setLoading(false);
+        if (myRefreshSeq === refreshSeqRef.current) setLoading(false);
       }
     },
     [loadCompanies, loadDashboard, refreshLiveTallyCompany, refreshTallyOpenBills, selectedCompanyId, selectedConnectionId]
@@ -1222,9 +1255,13 @@ export function CollectionsDashboardPage() {
         </div>
       </div>
 
-      {CASH_DISCOUNT_LIVE && (scanInfo || scanProgress) ? (
+      {CASH_DISCOUNT_LIVE && (loading || scannedAt) ? (
         <p className="mb-3 mt-2 text-right text-[11px] text-slate-500">
-          {scanProgress ?? (scanInfo ? scanInfo.label + ": " + scanInfo.detail : "")}
+          {loading
+            ? (scanProgress || "Updating from Tally…")
+            : scannedAt
+              ? `Updated ${scannedAt.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}`
+              : ""}
         </p>
       ) : <div className="mb-3" />}
 
@@ -1243,8 +1280,10 @@ export function CollectionsDashboardPage() {
         </div>
       ) : null}
 
-      {selectedCompany && selectedConnectionId && <ConnectorSupport key={selectedCompany.id + selectedConnectionId}
-        connectionId={selectedConnectionId} companyName={selectedCompany.companyName} onReconnect={() => void refreshAll()} />}
+      {selectedCompany && selectedConnectionId && !loading && (!dashboard || message?.tone === "error") && (
+        <ConnectorSupport key={selectedCompany.id + selectedConnectionId}
+          connectionId={selectedConnectionId} companyName={selectedCompany.companyName} onReconnect={() => void refreshAll()} />
+      )}
       {!dashboard ? <p role="status" className="rounded-xl border bg-white p-4 text-sm">
         {loading ? "Reading customer dues..." : "Dues unavailable. Refresh after checking the connector and company."}
       </p> : <>

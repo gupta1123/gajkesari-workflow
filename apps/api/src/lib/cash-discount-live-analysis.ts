@@ -11,6 +11,7 @@ import {
   derivePaymentFollowUpTiming,
   isCollectionOnlyPaymentFollowUp,
   sortPaymentFollowUpsByPriority,
+  type FollowupTermTimingConfig,
 } from "@/lib/payment-follow-up";
 import {
   analyseCashDiscountNarration,
@@ -49,6 +50,7 @@ export function analyseLiveCashDiscountSnapshot(params: {
   lastHeartbeatAt?: string | null;
   preview?: boolean;
   mode?: "all" | "cd" | "followups";
+  followupTermSettings?: FollowupTermTimingConfig | null;
 }) {
   const mode = params.mode ?? "all";
   const includeFollowUps = mode === "all" || mode === "followups";
@@ -150,7 +152,7 @@ export function analyseLiveCashDiscountSnapshot(params: {
     ? sortPaymentFollowUpsByPriority(narrationReviewRows
         .flatMap((row) => {
           if (toNumber(row.bill.pendingAmount) <= 0.005) return [];
-          const timing = derivePaymentFollowUpTiming(row.bill, today);
+          const timing = derivePaymentFollowUpTiming(row.bill, today, params.followupTermSettings);
           if (!timing.eligible) return [];
           const serialized = serializePaymentFollowUp({
             bill: row.bill,

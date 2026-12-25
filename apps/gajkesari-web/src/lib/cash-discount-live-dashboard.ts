@@ -330,7 +330,7 @@ async function readLiveOpenBillsNow(params: LiveReadParams): Promise<LiveOpenBil
   const queryPurpose = params.analysePath === "/api/collections/follow-ups/analyse" ? "followup_balances" : "cd_balances";
   const dateFrom = financialYearStart(financialYear);
 
-  onProgress?.("Reading customers from Tally...");
+  onProgress?.("Updating from Tally…");
   const [scope, masters] = await Promise.all([
     loadCustomerScope(connectionId, companyName),
     withBusyRetry(signal, () => runCashDiscountLiveRequest<{ ledgers?: LiveLedger[]; groups?: ScopeMaster[] }>({
@@ -360,7 +360,7 @@ async function readLiveOpenBillsNow(params: LiveReadParams): Promise<LiveOpenBil
   let scanned = false;
   try {
     onScanInfo?.({ mode: "fast", label: "Fast scan", detail: `Reading all ${customers.length} customers in one pass.` });
-    onProgress?.("Fast scan: reading the whole company from Tally...");
+    onProgress?.("Reading invoices from Tally…");
     const read = await withBusyRetry(signal, () => runCashDiscountLiveRequest<{ byLedger?: Record<string, LedgerBucket>; queryDiagnostics?: { evidenceCache?: { mode?: string; vouchersRead?: number; cachedVouchers?: number } } }>({
       connectionId, companyName, financialYear, signal, onProgress,
       operation: "fetch_customer_open_bills",
@@ -434,16 +434,34 @@ async function runLiveCashDiscountDashboard<T>(params: LiveReadParams): Promise<
       balances[canonical] = resolvedBalance;
     }
   }
-  onProgress?.("Analysing...");
+  onProgress?.("Updating from Tally…");
+  const followUpOpenBillsByLedger = followUps
+    ? Object.fromEntries(
+        Object.entries(byLedger).map(([name, bucket]) => {
+          const tallyDueByRef = new Map<string, string>();
+          for (const e of bucket.balance?.entries ?? []) {
+            if (e.kind === "Invoice" && e.reference && e.tallyDueDate) {
+              tallyDueByRef.set(e.reference, e.tallyDueDate);
+            }
+          }
+          const openBills = (bucket.openBills ?? []).map((rawBill) => {
+            const bill = rawBill as Record<string, unknown>;
+            if (bill.dueDate || tallyDueByRef.size === 0) return bill;
+            const ref = String(bill.referenceName ?? bill.voucherNumber ?? "");
+            const tallyDue = ref ? tallyDueByRef.get(ref) : undefined;
+            return tallyDue ? { ...bill, dueDate: tallyDue } : bill;
+          });
+          return [name, { openBills }];
+        })
+      )
+    : byLedger;
   const response = await postAnalysis(params.analysePath ?? "/api/collections/live/analyse", signal, {
       connectionId,
       companyName,
       financialYear,
       scan: {
         financialYear,
-        openBillsResult: { result: { byLedger: followUps
-          ? Object.fromEntries(Object.entries(byLedger).map(([name, bucket]) => [name, { openBills: bucket.openBills }]))
-          : byLedger } },
+        openBillsResult: { result: { byLedger: followUpOpenBillsByLedger } },
         ledgers: customers.map((customer) => ({ name: customer.name, parent: customer.parent ?? null, gstin: customer.gstin ?? null, raw: contactFields(customer) })),
         scanSummary: { complete: true, customerCount: customers.length },
       },

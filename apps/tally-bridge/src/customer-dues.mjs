@@ -13,12 +13,14 @@ function sameCounters(left, right) {
 
 export function createCustomerDues({ dir, normalizeLedger, readActiveCompany, readCounters, scan, today, onStatus = () => {} }) {
   const snapshots = new Map();
+  const externalChecks = new Map();
   let running = null;
   let progress = "";
   let failure = null;
   const directory = (company) => path.join(dir, createHash("sha256")
     .update(JSON.stringify([company.tallyUrl, company.guid, company.financialYear])).digest("hex"));
   const filename = (company) => path.join(directory(company), "dues.json");
+  const checkFilename = (company) => path.join(directory(company), "last-check.json");
 
   function get(company) {
     const key = filename(company);
@@ -35,6 +37,27 @@ export function createCustomerDues({ dir, normalizeLedger, readActiveCompany, re
     return snapshots.get(key);
   }
 
+  function getExternalCheck(company) {
+    const key = filename(company);
+    if (!externalChecks.has(key)) {
+      let savedCheck = null;
+      try {
+        const value = JSON.parse(fs.readFileSync(checkFilename(company), "utf8"));
+        if (value && typeof value.checkedAt === "string") {
+          savedCheck = {
+            checkedAt: value.checkedAt,
+            customers: Number.isFinite(value.customers) ? value.customers : null,
+            openBills: Number.isFinite(value.openBills) ? value.openBills : null,
+          };
+        }
+      } catch {
+        // Optional metadata file; missing or corrupt is safe to ignore.
+      }
+      externalChecks.set(key, savedCheck);
+    }
+    return externalChecks.get(key);
+  }
+
   // `ignoreAge` is for answering a page: Tally's change counters already prove
   // nothing changed, so an old snapshot is still right. The hourly rebuild is
   // done in the background and must never leave a page waiting on a full export.
@@ -44,16 +67,53 @@ export function createCustomerDues({ dir, normalizeLedger, readActiveCompany, re
   }
 
   function status(company) {
-    if (!company) return { status: "no_company" };
+    if (!company) return { status: "no_company", hasSnapshot: false };
+    const key = filename(company);
     const saved = get(company);
+    const ext = getExternalCheck(company);
+    const savedAt = saved?.checkedAt ? Date.parse(saved.checkedAt) : 0;
+    const extAt = ext?.checkedAt ? Date.parse(ext.checkedAt) : 0;
+    const useExt = Boolean(ext && extAt >= savedAt);
+    const checkedAt = useExt ? ext.checkedAt : (saved?.checkedAt ?? null);
+    const customers = useExt
+      ? ext.customers
+      : (saved ? saved.buckets.length : null);
+    const openBills = useExt
+      ? ext.openBills
+      : (saved ? saved.buckets.reduce((count, bucket) => count + bucket.openBills.length, 0) : null);
     return {
-      status: running ? "checking" : saved ? "prepared" : "not_prepared",
+      status: running ? "checking" : (saved || ext) ? "prepared" : "not_prepared",
+      hasSnapshot: Boolean(saved),
       companyName: company.companyName,
       financialYear: company.financialYear,
-      checkedAt: saved?.checkedAt ?? null,
-      lastError: failure?.file === filename(company) ? failure.message : null,
+      checkedAt,
+      customers,
+      openBills,
+      lastError: failure?.file === key ? failure.message : null,
       progress,
     };
+  }
+
+  function recordExternalCheck(company, info = {}) {
+    if (!company?.guid || !company?.tallyUrl) return;
+    const key = filename(company);
+    const entry = {
+      checkedAt: info.checkedAt || new Date().toISOString(),
+      customers: Number.isFinite(info.customers) ? info.customers : null,
+      openBills: Number.isFinite(info.openBills) ? info.openBills : null,
+    };
+    externalChecks.set(key, entry);
+    try {
+      fs.mkdirSync(directory(company), { recursive: true });
+      const checkFile = checkFilename(company);
+      const temp = `${checkFile}.${process.pid}.tmp`;
+      fs.writeFileSync(temp, JSON.stringify(entry));
+      fs.renameSync(temp, checkFile);
+    } catch {
+      // Non-fatal: in-memory status is already updated.
+    }
+    if (failure?.file === key) failure = null;
+    onStatus();
   }
 
   function prepare({ full = false, automatic = false, target, signal } = {}) {
@@ -150,5 +210,5 @@ export function createCustomerDues({ dir, normalizeLedger, readActiveCompany, re
       customers: saved?.buckets.length ?? null,
       openBills: saved ? saved.buckets.reduce((count, bucket) => count + bucket.openBills.length, 0) : null };
   }
-  return { prepare, read, status, summary };
+  return { prepare, read, status, summary, recordExternalCheck };
 }

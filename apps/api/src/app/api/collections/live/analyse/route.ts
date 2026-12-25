@@ -6,6 +6,7 @@ import { buildLiveCashDiscountDashboard } from "@/lib/cash-discount-live-dashboa
 import { loadLiveAnalysisContext } from "@/lib/cash-discount-live-context";
 import { toText } from "@/lib/collections";
 import { followupsEnabledFor } from "@/lib/followups/access";
+import { getFollowupPaymentTermSettings } from "@/lib/followups/term-settings";
 
 const gunzipAsync = promisify(gunzip);
 
@@ -56,9 +57,14 @@ async function POSTHandler(request: Request) {
 
     const followUps = new URL(request.url).pathname === '/api/collections/follow-ups/analyse';
     if (followUps && !followupsEnabledFor(user.id)) return jsonWithCors(request, { error: "Not found." }, { status: 404 });
-    const context = await loadLiveAnalysisContext(request, user.id, {
-      connectionId, companyName, financialYear: toText(body.financialYear, 20) || financialYear, followUps,
-    });
+    const [context, termSettingsResult] = await Promise.all([
+      loadLiveAnalysisContext(request, user.id, {
+        connectionId, companyName, financialYear: toText(body.financialYear, 20) || financialYear, followUps,
+      }),
+      followUps
+        ? getFollowupPaymentTermSettings({ ownerUserId: user.id, companyName })
+        : Promise.resolve(null),
+    ]);
     if (!context.ok) return jsonWithCors(request, { error: context.error }, { status: context.status });
 
     const analysisStartedAt = performance.now();
@@ -71,9 +77,15 @@ async function POSTHandler(request: Request) {
       connectionStatus: context.connectionStatus,
       lastHeartbeatAt: context.lastHeartbeatAt,
       followUps,
+      followupTermSettings: termSettingsResult?.settings ?? null,
     });
     const analysisMs = performance.now() - analysisStartedAt;
-    if (followUps) return jsonWithCors(request, dashboard);
+    if (followUps) {
+      return jsonWithCors(request, {
+        ...dashboard,
+        followupTermSettings: termSettingsResult?.settings ?? null,
+      });
+    }
     // The Cash Discount page shows only the debit note tabs and the totals. The
     // follow-up rows and per-bill narration analysis are about 21 MB for a large
     // company, so they are not sent back to it.

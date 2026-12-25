@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, net, ipcMain, safeStorage } from "electron";
+import { app, BrowserWindow, dialog, Menu, nativeImage, net, ipcMain, safeStorage, Tray } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -195,13 +195,16 @@ async function loadDirectEmbeddingConfig({ refresh = false } = {}) {
 }
 
 let mainWindow = null;
+let tray = null;
 let runner = null;
 let pendingProtocolUrl = null;
 let quitting = false;
 let lastStatus = {
-  title: "Waiting for connection",
-  detail: `Open ${BRAND_NAME} and click Connect.`,
+  title: "Checking connection",
+  detail: `Checking TallyPrime and ${BRAND_NAME}.`,
   state: "idle",
+  companyName: null,
+  financialYear: null,
 };
 
 function electronRequestFetch(input, init = {}) {
@@ -587,12 +590,52 @@ function parseConnectUrl(value) {
   };
 }
 
+function refreshTray() {
+  if (!tray || tray.isDestroyed()) return;
+  const statusLine = lastStatus.state === "connected" && lastStatus.companyName
+    ? `Connected: ${lastStatus.companyName}${lastStatus.financialYear ? ` (${lastStatus.financialYear})` : ""}`
+    : lastStatus.title || "Waiting for connection";
+  tray.setToolTip(`${CONNECTOR_NAME} · ${statusLine}`);
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: `${CONNECTOR_NAME} v${CONNECTOR_VERSION}`, enabled: false },
+    { label: statusLine, enabled: false },
+    { type: "separator" },
+    { label: "Open Connector", click: () => showWindow() },
+    {
+      label: "Check for updates",
+      click: () => {
+        showWindow();
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("navigate:updates");
+      },
+    },
+    { type: "separator" },
+    { label: "Quit Connector", click: () => { quitting = true; app.quit(); } },
+  ]));
+}
+
+function createTray() {
+  if (tray && !tray.isDestroyed()) return;
+  try {
+    const icon = nativeImage.createFromPath(brandLogoPath).resize({ width: 16, height: 16 });
+    tray = new Tray(icon);
+    tray.on("click", () => showWindow());
+    tray.on("double-click", () => showWindow());
+    refreshTray();
+  } catch (error) {
+    appendLog(errPath, `Tray icon unavailable: ${formatConnectorError(error)}`);
+  }
+}
+
 function sendStatus(status) {
   const nextStatus = { ...lastStatus, ...status };
   const companyFromTitle = String(nextStatus.title || "").match(/^Connected to\s+(.+)$/i)?.[1]?.trim();
   if (companyFromTitle) nextStatus.companyName = companyFromTitle;
-  if (["idle", "stopped", "expired", "error"].includes(nextStatus.state)) nextStatus.companyName = null;
+  if (["idle", "stopped", "expired", "error"].includes(nextStatus.state)) {
+    nextStatus.companyName = null;
+    nextStatus.financialYear = null;
+  }
   lastStatus = nextStatus;
+  refreshTray();
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send("status", lastStatus);
   }
@@ -600,6 +643,7 @@ function sendStatus(status) {
 
 function showWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
 }
@@ -714,18 +758,24 @@ async function startRunner() {
     },
     onStatus(cycle) {
       const result = cycle?.result || {};
+      const activeCompany = Array.isArray(result.companies)
+        ? result.companies.find((c) => c?.isActive) || result.companies[0]
+        : null;
       if (result.companyName) {
         sendStatus({
           title: `Connected to ${result.companyName}`,
-          detail: "Keep this app open while using Tally.",
+          detail: "Keep this app open in the background while using Tally.",
           state: "connected",
           companyName: result.companyName,
+          financialYear: activeCompany?.financialYear || lastStatus.financialYear || null,
         });
       } else if (result.tallyReachable) {
         sendStatus({
-          title: "Tally reachable",
-          detail: "Open a company in Tally Prime.",
+          title: "Open a company in Tally",
+          detail: "TallyPrime is running. Load your company to start syncing.",
           state: "warning",
+          companyName: null,
+          financialYear: null,
         });
       }
     },
@@ -819,12 +869,10 @@ function handleProtocolUrl(value) {
 function createWindow() {
   mainWindow = new BrowserWindow({
     title: CONNECTOR_NAME,
-    // Keep a 480 x 368 visible shell plus transparent room for rounded corners
-    // and a CSS shadow that can fade before reaching the native window edge.
-    width: 484,
-    height: 372,
-    minWidth: 424,
-    minHeight: 344,
+    width: 492,
+    height: 452,
+    minWidth: 440,
+    minHeight: 400,
     show: false,
     resizable: true,
     frame: false,
@@ -843,189 +891,301 @@ function createWindow() {
     <html>
       <head>
         <style>
-          :root{--ink:#2d2d2d;--muted:#595147;--body-soft:#8b8171;--line:#ddd2c2;--pill-line:#ddd2c2;--pill:#e6ddd1;--surface:#fff;--surface-sunk:#fbf8f3;--canvas:#f4f0e9;--brand:#4ca154;--brand-deep:#2d2d2d;--accent:#4ca154;--accent-soft:#e3f0e3;--amber:#e3a64a;--amber-soft:#fbeeda;--danger:#c1543b;--text-xs:11px;--text-sm:12px;--text-md:12.5px;--text-lg:16.5px}
+          :root{--ink:#221d18;--muted:#5e554b;--body-soft:#857b6d;--line:#e2d8c9;--pill-line:#dfd5c6;--pill:#eae2d6;--surface:#fff;--surface-sunk:#fbf8f3;--canvas:#f4f0e9;--brand:#4ca154;--brand-deep:#221d18;--accent:#2e7d3b;--accent-soft:#e4f3e6;--amber:#b97318;--amber-soft:#fbeeda;--danger:#c14734;--danger-soft:#fae6e2;--shadow-pop:0 10px 28px rgba(34,29,24,.14);--text-xs:11px;--text-sm:12px;--text-md:12.5px;--text-lg:16px}
           *{box-sizing:border-box}
           html,body{width:100%;height:100%;min-width:0;background:transparent;overflow:hidden}
-          body{position:relative;font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;margin:0;color:var(--ink);font-size:var(--text-md);line-height:1.35;letter-spacing:0}
-          .windowShell{position:absolute;inset:2px;border:1px solid rgba(45,45,45,.10);border-radius:16px;background:var(--canvas);box-shadow:none;overflow:hidden}
+          body{position:relative;font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;margin:0;color:var(--ink);font-size:var(--text-md);line-height:1.38;letter-spacing:0}
+          .windowShell{position:absolute;inset:2px;display:flex;flex-direction:column;border:1px solid rgba(34,29,24,.12);border-radius:16px;background:var(--canvas);overflow:hidden}
           button,input,textarea{font:inherit}
           button{cursor:pointer;font-size:var(--text-sm)}
-          button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:3px solid rgba(229,21,34,.18);outline-offset:2px}
-          .titleBar{height:38px;display:flex;align-items:center;padding-left:13px;color:#fff;background:var(--brand);-webkit-app-region:drag;user-select:none}
-          .titleBrand{display:flex;align-items:center;gap:8px;min-width:0;font-family:"Aptos Display","Aptos",sans-serif;font-size:var(--text-sm);font-weight:650}
-          .titleLogo{width:18px;height:18px;object-fit:contain;filter:drop-shadow(0 1px 1px rgba(0,0,0,.14))}
-          .windowControls{display:flex;margin-left:auto;height:100%;-webkit-app-region:no-drag}
-          .windowControl{width:46px;height:100%;border:0;background:transparent;color:rgba(255,255,255,.82);display:grid;place-items:center;font-size:16px}
-          .windowControl:hover{background:rgba(255,255,255,.1);color:#fff}.windowControl.close:hover{background:#c42b35}
-          #appContent{height:calc(100% - 38px);overflow:auto}
-          #localPanel,#updatesPanel,#duesPanel{display:none;position:absolute;inset:82px 0 0;background:var(--canvas);z-index:10;overflow-y:auto;overflow-x:hidden;padding:0 14px 16px}
+          button:focus-visible,input:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid rgba(46,125,59,.35);outline-offset:2px}
+          .titleBar{height:40px;flex:0 0 auto;display:flex;align-items:center;padding:0 8px 0 14px;border-radius:16px 16px 0 0;background:#fbf8f3;border-bottom:1px solid var(--line);color:var(--ink);-webkit-app-region:drag;user-select:none}
+          .titleBrand{display:flex;align-items:center;gap:8px;min-width:0;font-size:12.5px;font-weight:650;color:var(--ink)}
+          .titleMark{width:22px;height:22px;display:grid;place-items:center;flex:0 0 auto;border-radius:7px;background:linear-gradient(150deg,#f1c889 0%,#e3a64a 45%,#4ca154 100%);color:#fff}
+          .titleMark svg{width:13px;height:13px}
+          .windowControls{display:flex;align-items:center;margin-left:auto;-webkit-app-region:no-drag}
+          .windowControl{width:32px;height:28px;border:0;border-radius:7px;background:transparent;color:var(--muted);display:grid;place-items:center;font-size:13px}
+          .windowControl:hover{background:#e6ddd1;color:var(--ink)}.windowControl.close:hover{background:#f0d8d2;color:var(--danger)}
+          #appContent{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;background:var(--canvas);position:relative;display:flex;flex-direction:column}
+          .globalbar{display:flex;align-items:center;gap:8px;min-height:44px;padding:10px 16px 6px;background:var(--canvas);flex:0 0 auto}
+          .health{display:flex;align-items:center;gap:7px;min-width:0;flex:1}
+          .health strong{font-size:13px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .fyTag{flex:0 0 auto;padding:2px 7px;border-radius:999px;background:var(--pill);color:var(--muted);font-size:10.5px;font-weight:650}
+          .statusPill{flex:0 0 auto;display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;font-size:11px;font-weight:650;background:var(--accent-soft);color:var(--accent)}
+          .statusPill i{width:6px;height:6px;border-radius:50%;background:currentColor}
+          .statusPill.warning{background:var(--amber-soft);color:var(--amber)}
+          .statusPill.error{background:var(--danger-soft);color:var(--danger)}
+          .statusPill.offline{background:var(--pill);color:var(--muted)}
+          .moreWrap{position:relative;flex:0 0 auto}
+          .moreButton{width:30px;height:30px;border:0;border-radius:8px;background:transparent;color:var(--ink);font-size:17px;display:grid;place-items:center}
+          .moreButton:hover{background:var(--pill)}
+          .menu{display:none;position:absolute;right:0;top:34px;z-index:30;width:190px;padding:6px;background:#fff;border:1px solid var(--pill-line);border-radius:12px;box-shadow:var(--shadow-pop)}
+          .menu.open{display:block}
+          .menu button{display:block;width:100%;padding:8px 10px;border:0;border-radius:8px;background:transparent;text-align:left;font-size:12.5px;color:var(--ink)}
+          .menu button:hover{background:var(--surface-sunk)}
+          .menu .menuDivider{height:1px;background:var(--line);margin:5px 4px}
+          .menu .menuDanger{color:var(--danger)}
+          .homeView{flex:1;display:flex;flex-direction:column;padding:4px 16px 12px}
+          .homeHero{margin-bottom:12px}
+          .homeHero h1{font-size:16.5px;font-weight:700;line-height:1.25;margin:0}
+          .homeHero p{margin:3px 0 0;color:var(--muted);font-size:12px;line-height:1.4}
+          .homeTask{margin-bottom:12px;padding:10px 12px;border:1px solid var(--pill-line);border-radius:12px;background:var(--surface-sunk)}
+          .homeTaskHead{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:12px}
+          .homeTaskHead b{font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .homeTaskHead span{color:var(--muted);font-size:11px;flex:0 0 auto}
+          .homeProgress{height:5px;margin-top:7px;border-radius:99px;background:var(--pill);overflow:hidden}
+          .homeProgress i{display:block;width:0;height:100%;border-radius:inherit;background:linear-gradient(90deg,#e3a64a,#4ca154);transition:width .25s ease}
+          .homeProgress.indeterminate i{width:38%;animation:slideBar 1.2s ease-in-out infinite}
+          @keyframes slideBar{0%{transform:translateX(-110%)}100%{transform:translateX(280%)}}
+          .sectionLabel{font-size:10.5px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--body-soft);margin:10px 0 6px}
+          .sectionLabel:first-of-type{margin-top:2px}
+          .homeStatusGrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+          .homeStatusCard{min-width:0;display:flex;align-items:center;gap:10px;padding:11px 12px;border:1px solid var(--pill-line);border-radius:12px;background:#fff;text-align:left;transition:border-color .12s ease,background .12s ease}
+          .homeStatusCard:hover{border-color:#c7b9a3;background:var(--surface-sunk)}
+          .homeStatusCard.wide{width:100%}
+          .homeStatusIcon{width:32px;height:32px;display:grid;place-items:center;flex:0 0 auto;border-radius:9px;background:var(--pill);color:var(--muted);font-size:15px;font-weight:700}
+          .homeStatusIcon.ready{background:linear-gradient(150deg,#f1c889 0%,#e3a64a 45%,#4ca154 100%);color:#fff}
+          .homeStatusIcon.warn{background:var(--amber-soft);color:var(--amber)}
+          .homeStatusIcon.err{background:var(--danger-soft);color:var(--danger)}
+          .cardBody{min-width:0;flex:1}
+          .cardBody b{display:block;font-size:12.5px;font-weight:680;color:var(--ink)}
+          .cardBody .cardState{display:block;margin-top:2px;color:var(--amber);font-size:11.5px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .cardBody .cardState.ready{color:var(--accent)}
+          .cardBody .cardState.err{color:var(--danger)}
+          .cardBody .cardSub{display:block;margin-top:1px;color:var(--body-soft);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+          .cardChevron{flex:0 0 auto;color:var(--body-soft);font-size:15px;line-height:1}
+          .homeActions{margin-top:12px;display:flex;flex-direction:column;gap:7px}
+          .homeAction{width:100%;min-height:36px;padding:8px 14px;border:0;border-radius:10px;background:var(--ink);color:#fff;font-size:12.5px;font-weight:650}
+          .homeAction:hover{background:#12100d}
+          .homeAction:disabled{opacity:.6;cursor:wait}
+          .homeUpdateBanner{width:100%;margin-top:8px;padding:8px 12px;border:1px solid #d5e6d7;border-radius:10px;background:var(--accent-soft);color:var(--accent);font-size:12px;font-weight:650;text-align:center}
+          .homeUpdateBanner:hover{background:#d7ecd9}
+          .homeFooter{margin-top:auto;padding-top:10px;display:flex;justify-content:space-between;align-items:center;font-size:11px;color:var(--body-soft)}
+          .srOnly{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+          #localPanel,#updatesPanel,#duesPanel{display:none;position:absolute;inset:0;background:var(--canvas);z-index:15;overflow-y:auto;overflow-x:hidden;padding:0 16px 16px}
           #localPanel.open,#updatesPanel.open,#duesPanel.open{display:block}
-          #homeDuesCard{grid-column:1 / -1;display:flex;align-items:center;gap:10px}
-          #homeDuesCard .homeStatusIcon{margin:0;flex-shrink:0}
-          #duesPanel .row{margin-top:12px;gap:8px;flex-wrap:wrap}
-          .stickyHeader{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:9px;padding:10px 0 5px;background:linear-gradient(var(--canvas) 82%,rgba(246,241,236,0))}
-          .pageTitle,.screenTitle{font-family:"Aptos Display","Aptos",sans-serif;font-size:var(--text-lg);font-weight:700;line-height:1.2;letter-spacing:-.02em;margin:0}
-          .screenSubtitle{font-size:var(--text-sm);color:var(--muted);line-height:1.3;margin-top:1px}
-          .contextLine{display:flex;align-items:center;gap:6px;min-width:0;margin:0 0 8px;padding-left:39px;color:var(--muted);font-size:var(--text-sm)}
-          .contextLine strong{color:var(--ink);font-weight:680}
-          .contextCompany{max-width:65%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--ink);font-weight:650}
-          .step{min-width:0;background:var(--surface);border:1px solid var(--line);border-radius:14px}
-          .step{padding:11px 13px;margin-bottom:8px;box-shadow:0 2px 7px rgba(61,34,25,.03)}
+          .stickyHeader{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:8px;padding:10px 0 8px;background:linear-gradient(var(--canvas) 85%,rgba(244,240,233,0))}
+          .pageTitle{font-size:15.5px;font-weight:700;line-height:1.2;margin:0}
+          .iconBtn{width:30px;height:30px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--ink);font-size:16px;display:grid;place-items:center}
+          .iconBtn:hover{background:var(--pill)}
+          .step{min-width:0;background:var(--surface);border:1px solid var(--pill-line);border-radius:13px;padding:12px 13px;margin-bottom:8px}
           .stepReady{border-color:#b9dfca;background:linear-gradient(135deg,#fff 45%,#f1faf5)}
           .stepHeader{display:flex;align-items:center;gap:8px;margin-bottom:6px}
           .stepNumber{flex:0 0 21px;height:21px;border-radius:7px;display:grid;place-items:center;background:#eee8e3;color:#685c52;font-size:var(--text-xs);font-weight:750}
           .stepReady .stepNumber{background:var(--accent);color:#fff}
-          .stepCopy{min-width:0;flex:1}
-          .stepTitle{font-family:"Aptos Display","Aptos",sans-serif;font-size:var(--text-md);font-weight:700;line-height:1.2;margin:0}
-          .stepHint,.meta,.statusLine{font-size:var(--text-sm);color:var(--muted);line-height:1.3}
-          .metric{font-size:26px;font-weight:740;letter-spacing:-.04em;line-height:1;margin-bottom:4px}
+          .stepTitle{font-size:var(--text-md);font-weight:700;margin:0}
+          .meta,.statusLine{font-size:var(--text-sm);color:var(--muted);line-height:1.35}
           .row{display:flex;align-items:center;gap:10px;min-width:0}
           .rowBetween{justify-content:space-between}
-          .pill{display:inline-flex;align-items:center;gap:5px;max-width:100%;font-size:var(--text-xs);font-weight:650;padding:3px 7px;border-radius:999px;background:#f3f0ed;color:#62574e;border:1px solid var(--line);white-space:nowrap}
-          .pillReady{background:var(--accent-soft);color:#11643f;border-color:#b9dfca}
-          .btn{min-height:32px;padding:6px 12px;border-radius:9px;border:1px solid var(--brand-deep);background:var(--brand-deep);color:#fff;font-weight:680;transition:transform .12s ease,box-shadow .12s ease}
-          .btn:hover{transform:translateY(-1px);box-shadow:0 4px 12px rgba(35,27,22,.15)}
-          .btn:disabled{opacity:.5;cursor:not-allowed;transform:none;box-shadow:none}
-          .btnSecondary{min-height:32px;padding:6px 11px;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--ink);font-weight:650}
-          .iconBtn{width:32px;height:32px;padding:0;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--ink);font-size:16px}
-          .kv{font-size:12px;color:var(--muted);line-height:1.5;min-width:0;overflow-wrap:anywhere}
-          .kv b{color:var(--ink)}
-          .resultNote{display:none;margin-top:10px;padding:9px 10px;border-radius:9px;background:#f7f5f2;color:var(--muted);font-size:11px;line-height:1.4}
-          .field{width:100%;min-height:54px;border:1px solid #dcd4cc;border-radius:10px;padding:8px 10px;background:#fff;resize:vertical;line-height:1.35;color:var(--ink);font-size:var(--text-sm)}
-          .field::placeholder{color:#978d84}
-          .searchBar{display:flex;align-items:flex-end;gap:9px;margin-top:10px}
-          .searchBar .field{flex:1}
-          details{margin-top:10px}
-          summary{width:max-content;cursor:pointer;color:var(--muted);font-size:11px;list-style:none}
-          summary::-webkit-details-marker{display:none}
-          .options{display:flex;align-items:center;gap:12px;margin-top:10px;padding:10px;border-radius:10px;background:#f7f5f2}
-          .options input[type=number]{width:48px;border:1px solid #dcd4cc;border-radius:7px;padding:5px;background:#fff}
-          .resultCard{border:1px solid var(--line);border-radius:11px;background:#fff;padding:11px}
-          .resultTitle{font-size:13px;font-weight:700;margin-bottom:4px}
-          .titleBar{height:40px;padding:0 8px 0 14px;border-radius:16px 16px 0 0;background:#fbf8f3;border-bottom:1px solid #ddd2c2;color:var(--ink)}
-          .titleBrand{font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;font-size:12.5px;font-weight:650;color:var(--ink)}
-          .titleMark{width:22px;height:22px;display:grid;place-items:center;flex:0 0 auto;border-radius:7px;background:linear-gradient(150deg,#f1c889 0%,var(--amber) 45%,var(--accent) 100%);color:#fff}
-          .titleMark svg{width:13px;height:13px}
-          .windowControl{color:var(--muted);font-size:13px;width:32px;height:28px;border-radius:7px}
-          .windowControl:hover{background:#e6ddd1;color:var(--ink)}.windowControl.close:hover{background:#f0d8d2;color:var(--danger)}
-          #appContent{height:calc(100% - 40px);overflow:auto;border-radius:0 0 16px 16px;background:var(--canvas)}
-          .globalbar{display:flex;align-items:center;min-height:42px;padding:8px 14px 5px;background:var(--canvas)}
-          .health{display:flex;align-items:center;gap:7px;font-size:12.5px}.health strong{font-weight:650}
-          .connectionBadge{width:8px;height:8px;border-radius:50%;background:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
-          .connectionBadge.warning{background:var(--amber);box-shadow:0 0 0 3px var(--amber-soft)}.connectionBadge.error{background:var(--danger);box-shadow:0 0 0 3px var(--danger-soft)}.connectionBadge.offline{background:var(--body-soft);box-shadow:0 0 0 3px var(--pill)}
-          .moreWrap{position:relative;margin-left:auto}.moreButton{width:30px;height:30px;border:0;border-radius:8px;background:transparent;color:var(--ink);font-size:18px}.moreButton:hover{background:var(--pill)}
-          .menu{display:none;position:absolute;right:0;top:34px;z-index:20;width:180px;padding:6px;background:#fff;border:1px solid var(--pill-line);border-radius:12px;box-shadow:var(--shadow-pop)}.menu.open{display:block}.menu button{display:block;width:100%;padding:8px 9px;border:0;border-radius:8px;background:transparent;text-align:left;font-size:13px}.menu button:hover{background:var(--surface-sunk)}
-          .homeView{padding:3px 14px 16px}.homeView h1{font-family:"Segoe UI Variable Text","Segoe UI",sans-serif;font-size:16.5px;line-height:1.2;margin:0}.homeView>p{max-width:400px;margin:4px 0 13px;color:var(--body-soft);font-size:12.5px;line-height:1.45}.homeStatusGrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}.homeStatusCard{min-width:0;padding:10px;border:1px solid var(--pill-line);border-radius:11px;background:#fff;text-align:left}.homeStatusCard:hover{border-color:#cbbfaa;background:var(--surface-sunk)}.homeStatusIcon{width:28px;height:28px;display:grid;place-items:center;margin-bottom:8px;border-radius:8px;background:var(--accent-soft);color:var(--ink);font-size:16px;font-weight:700}.homeStatusIcon.ready{background:linear-gradient(150deg,#f1c889 0%,var(--amber) 45%,var(--accent) 100%);color:#fff}.homeStatusCard b{display:block;font-size:12.5px}.homeStatusCard span{display:block;margin-top:3px;color:var(--amber);font-size:11px;font-weight:650}.homeStatusCard span.ready{color:var(--accent)}.homeAction{width:100%;min-height:36px;padding:8px 14px;border:0;border-radius:10px;background:var(--ink);color:#fff;font-size:13px;font-weight:650}.homeAction:hover{background:#1c1c1c}.connectionAction{margin-bottom:9px}.homeTask{margin-bottom:12px;padding:11px 12px;border:1px solid var(--pill-line);border-radius:12px;background:var(--surface-sunk)}.homeTask>div:first-child{display:flex;justify-content:space-between;font-size:12.5px}.homeTask>div:first-child span{color:var(--body-soft)}.homeProgress{height:5px;margin-top:8px;border-radius:99px;background:var(--pill);overflow:hidden}.homeProgress i{display:block;width:0;height:100%;border-radius:inherit;background:var(--accent)}.srOnly{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
-          #localPanel{inset:82px 0 0;padding:0 14px 16px;background:var(--canvas)}
-          #localPanel .stickyHeader{padding:8px 0 5px;background:linear-gradient(var(--canvas) 82%,rgba(244,240,233,0))}.iconBtn{border:0;background:transparent}.iconBtn:hover{background:var(--pill)}
-          #localPanel .contextLine{display:none}
-          #localPanel .step{border-color:var(--pill-line);border-radius:13px;box-shadow:none}.stepReady{border-color:#b9dfca;background:linear-gradient(135deg,#fff 45%,#f1faf5)}
-          #localPanel .btnSecondary{min-height:30px;padding:6px 10px;border-radius:8px;background:transparent;font-size:12px;font-weight:600}
-          #localPanel #steadyCheckBtn{min-height:30px;padding:6px 10px;border-radius:8px;background:transparent;font-size:12px;font-weight:600}
-          .steadyHero{display:flex;align-items:center;gap:12px;padding:13px;border:1px solid var(--pill-line);border-radius:12px;background:var(--surface-sunk);margin-bottom:10px}.steadyHeroIcon{width:42px;height:42px;display:grid;place-items:center;flex:0 0 auto;border-radius:11px;background:linear-gradient(150deg,#f1c889 0%,var(--amber) 45%,var(--accent) 100%);color:#fff;font-size:19px}.steadyHeroHead{display:flex;align-items:center;gap:7px;flex-wrap:wrap}.steadyHero h2{margin:0;font-size:14.5px}.steadyHero p{margin:2px 0 0;color:var(--muted);font-size:11.5px}.freshnessPill{padding:2px 9px;border-radius:999px;background:var(--accent-soft);color:#2e6b37;font-size:10.5px;font-weight:700}.freshnessPill.stale{background:var(--amber-soft);color:#8c5e20}.freshnessPill.checking{background:#e6ddd1;color:var(--muted)}.steadyActions{display:flex;align-items:center;gap:9px;margin-bottom:8px}.steadyMeta{display:flex;justify-content:space-between;padding:9px 1px 0;border-top:1px solid var(--line);color:var(--muted);font-size:11.5px}.steadyMeta strong{color:var(--ink);font-weight:650}
-          #updatesPanel .stickyHeader{padding:8px 0 5px;background:linear-gradient(var(--canvas) 82%,rgba(244,240,233,0))}
-          .updateContext{margin:0 0 11px;padding-left:39px;color:var(--body-soft);font-size:11.5px}
-          .updateHero{display:flex;align-items:center;gap:12px;padding:13px;border:1px solid var(--pill-line);border-radius:12px;background:var(--surface-sunk)}
-          .updateTile{width:42px;height:42px;display:grid;place-items:center;flex:0 0 auto;border-radius:11px;background:linear-gradient(150deg,#f1c889 0%,var(--amber) 45%,var(--accent) 100%);color:#fff;font-size:19px}
-          .updateVersion{margin:0 0 2px;color:var(--body-soft);font-size:11px}.updateHero h2{margin:0 0 2px;font-size:14.5px;line-height:1.2}.updateHero p:last-child{margin:0;color:var(--body-soft);font-size:11.5px}
-          .updateAction{width:100%;min-height:34px;margin-top:11px;padding:7px 12px;border:0;border-radius:9px;background:var(--ink);color:#fff;font-size:12.5px;font-weight:650}.updateAction:hover{background:#1c1c1c}.updateAction:disabled{opacity:.65;cursor:wait}
-          @media(max-width:460px){#localPanel{padding-left:14px;padding-right:14px}.contextLine{padding-left:0}.searchBar{align-items:stretch;flex-direction:column}.searchBar .btn{width:100%}}
+          .btn{min-height:33px;padding:6px 13px;border-radius:9px;border:1px solid var(--brand-deep);background:var(--brand-deep);color:#fff;font-weight:650}
+          .btn:hover{background:#12100d}
+          .btn:disabled{opacity:.5;cursor:not-allowed}
+          .btnSecondary{min-height:33px;padding:6px 12px;border-radius:9px;border:1px solid var(--line);background:#fff;color:var(--ink);font-weight:600}
+          .btnSecondary:hover{background:var(--surface-sunk)}
+          .btnSecondary:disabled{opacity:.5;cursor:not-allowed}
+          .resultNote{display:none;margin-top:9px;padding:9px 10px;border-radius:9px;background:#fff;border:1px solid var(--line);color:var(--muted);font-size:11.5px;line-height:1.4}
+          .steadyHero{display:flex;align-items:center;gap:12px;padding:13px;border:1px solid var(--pill-line);border-radius:12px;background:#fff;margin-bottom:10px}
+          .steadyHeroIcon{width:40px;height:40px;display:grid;place-items:center;flex:0 0 auto;border-radius:11px;background:linear-gradient(150deg,#f1c889 0%,#e3a64a 45%,#4ca154 100%);color:#fff;font-size:18px;font-weight:700}
+          .steadyHeroIcon.warn{background:var(--amber-soft);color:var(--amber)}
+          .steadyHeroIcon.err{background:var(--danger-soft);color:var(--danger)}
+          .steadyHeroHead{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+          .steadyHero h2{margin:0;font-size:14px;font-weight:700}
+          .steadyHero p{margin:2px 0 0;color:var(--muted);font-size:11.5px;line-height:1.35}
+          .freshnessPill{padding:2px 8px;border-radius:999px;background:var(--accent-soft);color:var(--accent);font-size:10.5px;font-weight:700}
+          .freshnessPill.stale{background:var(--amber-soft);color:var(--amber)}
+          .freshnessPill.err{background:var(--danger-soft);color:var(--danger)}
+          .freshnessPill.checking{background:var(--pill);color:var(--muted)}
+          .steadyActions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+          .steadyMeta{display:flex;justify-content:space-between;gap:10px;padding:10px 2px 0;border-top:1px solid var(--line);color:var(--muted);font-size:11.5px}
+          .steadyMeta strong{color:var(--ink);font-weight:650;text-align:right}
+          .updateContext{margin:0 0 10px;color:var(--body-soft);font-size:11.5px}
+          .updateAction{width:100%;min-height:35px;margin-top:10px;padding:7px 12px;border:0;border-radius:9px;background:var(--ink);color:#fff;font-size:12.5px;font-weight:650}
+          .updateAction:hover{background:#12100d}
+          .updateAction:disabled{opacity:.6;cursor:wait}
         </style>
       </head>
       <body>
         <div class="windowShell">
-        <header class="titleBar">
-          <div class="titleBrand"><span class="titleMark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M4 12a8 8 0 0 1 13.66-5.66M20 12a8 8 0 0 1-13.66 5.66" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M17.5 3.5V7H14M6.5 20.5V17H10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span><span>${CONNECTOR_NAME}</span></div>
-          <div class="windowControls">
-            <button id="minimizeBtn" class="windowControl" aria-label="Minimize">−</button>
-            <button id="maximizeBtn" class="windowControl" aria-label="Maximize">□</button>
-            <button id="closeBtn" class="windowControl close" aria-label="Close">×</button>
-          </div>
-        </header>
-        <main id="appContent">
-          <div class="globalbar">
-            <div class="health"><strong id="homeCompany">Solution Nyx</strong><span id="homeConnectionBadge" class="connectionBadge" role="status" aria-label="Tally connected" title="Tally connected"></span></div>
-            <div class="moreWrap"><button id="menuBtn" class="moreButton" title="More" aria-label="More options">⋮</button><div id="menu" class="menu"><button id="menuLocalMatching">Ledger matching</button><button id="menuReconcile">Check deleted ledgers</button><button id="menuUpdates">Connector updates</button></div></div>
-          </div>
-          <section id="homeView" class="homeView">
-            <div id="homeTask" class="homeTask" hidden><div><b id="homeTaskText">Working…</b><span id="homeTaskPercent">0%</span></div><div class="homeProgress"><i id="homeTaskProgress"></i></div></div>
-            <h1 id="homeTitle">Finish ledger setup</h1>
-            <p id="homeCopy">Prepare the company once. The connector keeps both parts up to date after that.</p>
-            <div class="homeStatusGrid">
-              <button class="homeStatusCard" id="homeLedgerCard"><div class="homeStatusIcon" id="homeLedgerIcon">▦</div><b>Ledger data</b><span id="homeLedgerState">Not available</span></button>
-              <button class="homeStatusCard" id="homeVectorCard"><div class="homeStatusIcon" id="homeVectorIcon">◇</div><b>Match preparation</b><span id="homeVectorState">Not available</span></button>
-              <button class="homeStatusCard" id="homeDuesCard">
+          <header class="titleBar">
+            <div class="titleBrand">
+              <span class="titleMark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M4 12a8 8 0 0 1 13.66-5.66M20 12a8 8 0 0 1-13.66 5.66" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M17.5 3.5V7H14M6.5 20.5V17H10" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+              <span>${CONNECTOR_NAME}</span>
+            </div>
+            <div class="windowControls">
+              <button id="minimizeBtn" class="windowControl" aria-label="Minimize">−</button>
+              <button id="maximizeBtn" class="windowControl" aria-label="Maximize">□</button>
+              <button id="closeBtn" class="windowControl close" aria-label="Hide to tray">×</button>
+            </div>
+          </header>
+
+          <main id="appContent">
+            <div class="globalbar">
+              <div class="health">
+                <strong id="homeCompany">Checking Tally…</strong>
+                <span id="homeFy" class="fyTag" hidden></span>
+                <span id="homeStatusPill" class="statusPill offline" role="status"><i></i><span id="homeStatusText">Checking</span></span>
+              </div>
+              <div class="moreWrap">
+                <button id="menuBtn" class="moreButton" title="More options" aria-label="More options">⋮</button>
+                <div id="menu" class="menu">
+                  <button id="menuCustomerDues">Customer dues</button>
+                  <button id="menuLocalMatching">Ledger matching</button>
+                  <button id="menuReconcile">Check deleted ledgers</button>
+                  <button id="menuUpdates">Connector updates</button>
+                  <div class="menuDivider"></div>
+                  <button id="menuQuit" class="menuDanger">Quit connector</button>
+                </div>
+              </div>
+            </div>
+
+            <section id="homeView" class="homeView">
+              <div class="homeHero">
+                <h1 id="homeTitle">Checking TallyPrime…</h1>
+                <p id="homeCopy">Make sure TallyPrime is open with your company loaded.</p>
+              </div>
+
+              <div id="homeTask" class="homeTask" hidden>
+                <div class="homeTaskHead"><b id="homeTaskText">Working…</b><span id="homeTaskPercent"></span></div>
+                <div id="homeTaskBar" class="homeProgress"><i id="homeTaskProgress"></i></div>
+              </div>
+
+              <button id="homeUpdateNotice" class="homeUpdateBanner" hidden>Connector update available · View update</button>
+
+              <div class="sectionLabel">Cash Discounts &amp; Follow-ups</div>
+              <button class="homeStatusCard wide" id="homeDuesCard">
                 <div class="homeStatusIcon" id="homeDuesIcon" aria-hidden="true">&#8377;</div>
-                <div><b>Customer dues</b><span id="homeDuesState">Not checked</span></div>
+                <div class="cardBody">
+                  <b>Customer dues</b>
+                  <span class="cardState" id="homeDuesState">Not checked</span>
+                  <span class="cardSub" id="homeDuesSub" hidden></span>
+                </div>
+                <span class="cardChevron" aria-hidden="true">›</span>
               </button>
+
+              <div class="sectionLabel">Bank Reconciliation</div>
+              <div class="homeStatusGrid">
+                <button class="homeStatusCard" id="homeLedgerCard">
+                  <div class="homeStatusIcon" id="homeLedgerIcon" aria-hidden="true">▦</div>
+                  <div class="cardBody">
+                    <b>Ledger data</b>
+                    <span class="cardState" id="homeLedgerState">Not synced</span>
+                  </div>
+                  <span class="cardChevron" aria-hidden="true">›</span>
+                </button>
+                <button class="homeStatusCard" id="homeVectorCard">
+                  <div class="homeStatusIcon" id="homeVectorIcon" aria-hidden="true">◇</div>
+                  <div class="cardBody">
+                    <b>Match index</b>
+                    <span class="cardState" id="homeVectorState">Not ready</span>
+                  </div>
+                  <span class="cardChevron" aria-hidden="true">›</span>
+                </button>
+              </div>
+
+              <div class="homeActions">
+                <button class="homeAction" id="connectionCheckBtn" hidden>Recheck connection</button>
+                <button class="homeAction" id="homeSetupBtn" hidden>Set up ledger matching</button>
+              </div>
+
+              <div class="homeFooter">
+                <span>Version ${CONNECTOR_VERSION}</span>
+                <span>Closing minimizes to system tray</span>
+              </div>
+              <div id="statusAnnounce" class="srOnly" aria-live="polite">Checking connection</div>
+            </section>
+
+            <div id="localPanel">
+              <div class="stickyHeader">
+                <button id="backBtn" class="iconBtn" aria-label="Back to connector home">←</button>
+                <h2 class="pageTitle">Ledger matching</h2>
+              </div>
+              <div id="companyIdentity" style="display:none"></div>
+              <div id="ledgerCount" style="display:none"></div>
+              <div id="companyGuid" style="display:none"></div>
+              <div id="localDbStatus" style="display:none"></div>
+              <div id="localDbPath" style="display:none"></div>
+              <span id="dbStatusPill" style="display:none"></span>
+
+              <section id="ledgerStep" class="step stepReady">
+                <div class="stepHeader"><div class="stepNumber">1</div><div class="stepTitle">Ledgers</div></div>
+                <div class="row rowBetween"><div><div id="syncState" class="statusLine">Ready</div><div id="lastSync" class="meta">Not updated yet</div></div><button id="syncBtn" class="btn">Refresh</button></div>
+                <div id="syncCounts" class="resultNote"></div>
+              </section>
+
+              <section id="vectorStep" class="step">
+                <div class="stepHeader"><div class="stepNumber">2</div><div class="stepTitle">Search index</div></div>
+                <div class="row rowBetween"><div><div id="vectorState" class="statusLine">Waiting for ledgers</div><div id="lastVector" class="meta">Not indexed yet</div></div><button id="vectorBtn" class="btnSecondary">Update index</button></div>
+                <div id="vectorCount" style="display:none"></div><div id="vectorProgress" class="resultNote"></div>
+              </section>
+
+              <div id="ledgerSteady" hidden>
+                <div class="steadyHero">
+                  <div class="steadyHeroIcon" id="steadyHeroIcon" aria-hidden="true">✓</div>
+                  <div style="min-width:0;flex:1">
+                    <div class="steadyHeroHead">
+                      <h2 id="steadyHeroTitle">Ledgers ready</h2>
+                      <span class="freshnessPill" id="steadyFreshness">Up to date</span>
+                    </div>
+                    <p id="steadyHeroSub">Synced recently</p>
+                  </div>
+                </div>
+                <div class="steadyActions">
+                  <button id="steadySyncBtn" class="btn" hidden>Sync now</button>
+                  <button id="steadyCheckBtn" class="btnSecondary">Check for changes</button>
+                </div>
+                <div id="steadyProgress" class="resultNote"></div>
+                <div class="steadyMeta"><span>Bank Reconciliation index</span><strong id="steadyVectorMeta">Ready</strong></div>
+              </div>
             </div>
-            <button class="homeAction connectionAction" id="connectionCheckBtn" hidden>Recheck connection</button>
-            <button class="homeAction" id="homeSetupBtn">Set up ledger matching</button>
-            <div id="statusAnnounce" class="srOnly" aria-live="polite">Waiting for connection</div>
-          </section>
-        </main>
 
-        <div id="localPanel">
-          <div class="stickyHeader">
-            <button id="backBtn" class="iconBtn" aria-label="Back to connector status">←</button>
-            <div class="pageTitle">Ledger matching</div>
-          </div>
-          <div class="contextLine"><span id="companyIdentity" class="contextCompany">Checking Tally…</span><span>·</span><span><strong id="ledgerCount">—</strong> ledgers</span></div>
-          <div id="companyGuid" style="display:none"></div><div id="localDbStatus" style="display:none"></div><div id="localDbPath" style="display:none"></div><span id="dbStatusPill" style="display:none"></span>
-
-          <section id="ledgerStep" class="step stepReady">
-            <div class="stepHeader"><div class="stepNumber">1</div><div class="stepTitle">Ledgers</div></div>
-            <div class="row rowBetween"><div><div id="syncState" class="statusLine">Ready</div><div id="lastSync" class="meta">Not updated yet</div></div><button id="syncBtn" class="btn">Refresh</button></div>
-            <div id="syncCounts" class="resultNote"></div>
-          </section>
-
-          <section id="vectorStep" class="step">
-            <div class="stepHeader"><div class="stepNumber">2</div><div class="stepTitle">Search index</div></div>
-            <div class="row rowBetween"><div><div id="vectorState" class="statusLine">Waiting for ledgers</div><div id="lastVector" class="meta">Not indexed yet</div></div><button id="vectorBtn" class="btnSecondary">Update index</button></div>
-            <div id="vectorCount" style="display:none"></div><div id="vectorProgress" class="resultNote"></div>
-          </section>
-          <div id="ledgerSteady" hidden>
-            <div class="steadyHero"><div class="steadyHeroIcon"><iconify-icon id="steadyHeroIcon" icon="ph:check-bold"></iconify-icon></div><div><div class="steadyHeroHead"><h2 id="steadyHeroTitle">12,000 ledgers matched</h2><span class="freshnessPill" id="steadyFreshness">Up to date</span></div><p id="steadyHeroSub">Synced today</p></div></div>
-            <div class="steadyActions"><button id="steadySyncBtn" class="btn" hidden>Sync now</button><button id="steadyCheckBtn" class="btnSecondary">Check for changes</button></div>
-            <div id="steadyProgress" class="resultNote"></div>
-            <div class="steadyMeta"><span>Match preparation</span><strong id="steadyVectorMeta">12,000 of 12,000 vectors ready</strong></div>
-          </div>
-
-        </div>
-
-        <div id="duesPanel">
-          <div class="stickyHeader">
-            <button id="duesBackBtn" class="iconBtn" aria-label="Back to connector status">&#8592;</button>
-            <h2 class="pageTitle">Customer dues</h2>
-          </div>
-          <p class="meta" id="duesCompany"></p>
-          <p class="meta">Prepare Tally dues for Cash Discounts and Payment Follow-ups.</p>
-          <div class="statusLine" id="duesStatus" role="status" aria-live="polite"></div>
-          <div class="row">
-            <button class="btn" id="checkDuesBtn">Check customer dues</button>
-            <button class="btnSecondary" id="rebuildDuesBtn" hidden>Check everything again</button>
-          </div>
-        </div>
-
-        <div id="updatesPanel">
-          <div class="stickyHeader">
-            <button id="updatesBackBtn" class="iconBtn" aria-label="Back to connector status">←</button>
-            <div class="pageTitle">Connector updates</div>
-          </div>
-          <p class="updateContext">Keep the connector secure and reliable</p>
-          <div class="updateHero">
-            <div class="updateTile" aria-hidden="true">✓</div>
-            <div>
-              <p class="updateVersion">Current version ${CONNECTOR_VERSION}</p>
-              <h2 id="updateTitle">Connector updates</h2>
-              <p id="updateCopy">Check for the latest improvements.</p>
+            <div id="duesPanel">
+              <div class="stickyHeader">
+                <button id="duesBackBtn" class="iconBtn" aria-label="Back to connector home">←</button>
+                <h2 class="pageTitle">Customer dues</h2>
+              </div>
+              <p class="updateContext">Keeps Tally vouchers, open bills, and balances warm locally so Cash Discounts and Payment Follow-ups open in seconds.</p>
+              <div class="steadyHero">
+                <div class="steadyHeroIcon" id="duesHeroIcon" aria-hidden="true">&#8377;</div>
+                <div style="min-width:0;flex:1">
+                  <div class="steadyHeroHead">
+                    <h2 id="duesHeroTitle">Customer dues</h2>
+                    <span class="freshnessPill stale" id="duesPill">Not checked</span>
+                  </div>
+                  <p id="duesStatus" role="status" aria-live="polite">Prepare Tally data once; changes sync automatically in the background.</p>
+                </div>
+              </div>
+              <div id="duesProgressWrap" class="homeTask" hidden>
+                <div class="homeTaskHead"><b id="duesProgressText">Checking Tally…</b><span>Live</span></div>
+                <div class="homeProgress indeterminate"><i></i></div>
+              </div>
+              <div class="steadyActions">
+                <button class="btn" id="checkDuesBtn">Check customer dues</button>
+                <button class="btnSecondary" id="rebuildDuesBtn" hidden>Full recheck</button>
+              </div>
+              <div class="steadyMeta"><span>Active company</span><strong id="duesCompany">—</strong></div>
+              <div class="steadyMeta" id="duesSummaryRow" hidden><span>Cached data</span><strong id="duesSummaryText">—</strong></div>
             </div>
-          </div>
-          <button id="checkUpdatesBtn" class="updateAction">Check for updates</button>
-          <p id="updateLastUpdated" class="meta" hidden></p>
-          <progress id="updateProgress" max="100" value="0" hidden style="width:100%;margin-top:12px;accent-color:#b87529" aria-label="Update download progress"></progress>
-          <p id="updateNotice" class="meta" role="status" aria-live="polite"></p>
-        </div>
+
+            <div id="updatesPanel">
+              <div class="stickyHeader">
+                <button id="updatesBackBtn" class="iconBtn" aria-label="Back to connector home">←</button>
+                <h2 class="pageTitle">Connector updates</h2>
+              </div>
+              <p class="updateContext">Keep the connector fast, secure, and up to date.</p>
+              <div class="steadyHero">
+                <div class="steadyHeroIcon" aria-hidden="true">✓</div>
+                <div style="min-width:0;flex:1">
+                  <p class="meta" id="updateVersion" style="margin:0 0 2px;font-size:11px">Current version ${CONNECTOR_VERSION}</p>
+                  <h2 id="updateTitle">Connector updates</h2>
+                  <p id="updateCopy">Check for the latest improvements.</p>
+                </div>
+              </div>
+              <button id="checkUpdatesBtn" class="updateAction">Check for updates</button>
+              <p id="updateLastUpdated" class="meta" hidden style="margin-top:8px"></p>
+              <progress id="updateProgress" max="100" value="0" hidden style="width:100%;margin-top:10px;accent-color:#2e7d3b" aria-label="Update download progress"></progress>
+              <p id="updateNotice" class="meta" role="status" aria-live="polite" style="margin-top:8px"></p>
+            </div>
+          </main>
         </div>
 
         <script>
@@ -1035,9 +1195,11 @@ function createWindow() {
           document.getElementById('closeBtn').addEventListener('click', () => ipcRenderer.send('window:close'));
           const menuBtn = document.getElementById('menuBtn');
           const menu = document.getElementById('menu');
+          const menuCustomerDues = document.getElementById('menuCustomerDues');
           const menuLocalMatching = document.getElementById('menuLocalMatching');
           const menuReconcile = document.getElementById('menuReconcile');
           const menuUpdates = document.getElementById('menuUpdates');
+          const menuQuit = document.getElementById('menuQuit');
           const localPanel = document.getElementById('localPanel');
           const updatesPanel = document.getElementById('updatesPanel');
           const duesPanel = document.getElementById('duesPanel');
@@ -1055,73 +1217,206 @@ function createWindow() {
           const connectionCheckBtn = document.getElementById('connectionCheckBtn');
           const homeLedgerCard = document.getElementById('homeLedgerCard');
           const homeVectorCard = document.getElementById('homeVectorCard');
-          const homeBadge = document.getElementById('homeConnectionBadge');
+          const homeStatusPill = document.getElementById('homeStatusPill');
+          const homeStatusText = document.getElementById('homeStatusText');
+          const homeFy = document.getElementById('homeFy');
+          const homeTask = document.getElementById('homeTask');
+          const homeTaskText = document.getElementById('homeTaskText');
+          const homeTaskPercent = document.getElementById('homeTaskPercent');
+          const homeTaskBar = document.getElementById('homeTaskBar');
+          const homeTaskProgress = document.getElementById('homeTaskProgress');
+          const homeUpdateNotice = document.getElementById('homeUpdateNotice');
           let currentConnectionState = 'idle';
+          let currentCompanyName = '';
+          let currentFinancialYear = '';
           let matchingReady = false;
+          let activeVectorTask = null;
+
+          function fmtTime(iso){ if(!iso) return '—'; try{ return new Date(iso).toLocaleString([], {dateStyle:'medium',timeStyle:'short'}); }catch{ return iso; } }
+          function fmtShortTime(iso){ if(!iso) return ''; try{ return new Date(iso).toLocaleTimeString([], {hour:'numeric',minute:'2-digit'}); }catch{ return ''; } }
+          function formatCount(value){ return Number(value||0).toLocaleString('en-IN'); }
+
+          function renderHomeHero(){
+            const titleEl = document.getElementById('homeTitle');
+            const copyEl = document.getElementById('homeCopy');
+            if (currentConnectionState === 'connected') {
+              titleEl.textContent = 'Connected to Tally';
+              copyEl.textContent = 'Keep this app open in the background while using Gajkesari.';
+            } else if (currentConnectionState === 'warning') {
+              titleEl.textContent = 'Open a company in Tally';
+              copyEl.textContent = 'TallyPrime is running. Load your company to start syncing.';
+            } else if (currentConnectionState === 'expired') {
+              titleEl.textContent = 'Reconnect required';
+              copyEl.textContent = 'Open Gajkesari in your browser and click Connect again.';
+            } else if (currentConnectionState === 'error') {
+              titleEl.textContent = 'Tally not connected';
+              copyEl.textContent = 'Open TallyPrime on this PC, then click Recheck connection.';
+            } else if (currentConnectionState === 'running') {
+              titleEl.textContent = 'Connecting to Tally…';
+              copyEl.textContent = 'Checking TallyPrime and your saved connection.';
+            } else {
+              titleEl.textContent = 'Waiting to connect';
+              copyEl.textContent = 'Open Gajkesari in your browser and click Connect.';
+            }
+          }
+
+          function renderHomeTask(){
+            const duesChecking = duesRequestPending || duesStatus.status === 'checking';
+            if (duesChecking) {
+              homeTask.hidden = false;
+              homeTaskText.textContent = duesStatus.progress || 'Updating customer dues from Tally…';
+              homeTaskPercent.textContent = 'Syncing';
+              homeTaskBar.classList.add('indeterminate');
+              homeTaskProgress.style.width = '';
+              return;
+            }
+            if (activeVectorTask) {
+              const pct = activeVectorTask.total > 0 ? Math.min(100, Math.round((activeVectorTask.done / activeVectorTask.total) * 100)) : 0;
+              homeTask.hidden = false;
+              homeTaskText.textContent = 'Preparing ledger match index…';
+              homeTaskPercent.textContent = pct + '%';
+              homeTaskBar.classList.remove('indeterminate');
+              homeTaskProgress.style.width = pct + '%';
+              return;
+            }
+            homeTask.hidden = true;
+          }
 
           function setStatus(data){
             const state = data.state || 'idle';
             currentConnectionState = state;
-            homeBadge.className = 'connectionBadge ' + (state === 'connected' ? '' : state === 'expired' ? 'warning' : state === 'error' ? 'error' : state === 'stopped' ? 'offline' : 'warning');
-            homeBadge.title = data.detail || data.title || 'Tally status';
-            homeBadge.setAttribute('aria-label', data.detail || data.title || 'Tally status');
-            const connectedCompany = String(data.companyName || '').trim() || String(data.title || '').match(/^Connected to\s+(.+)$/i)?.[1]?.trim();
-            if(connectedCompany) document.getElementById('homeCompany').textContent = connectedCompany;
-            else if(state === 'error' || state === 'stopped' || state === 'idle' || state === 'expired') document.getElementById('homeCompany').textContent = data.title || 'Tally not connected';
-            const needsCheck = state === 'error' || state === 'stopped' || state === 'idle' || state === 'expired' || state === 'warning';
+            const connectedCompany = String(data.companyName || '').trim() || String(data.title || '').match(/^Connected to\\s+(.+)$/i)?.[1]?.trim() || '';
+            if (connectedCompany) currentCompanyName = connectedCompany;
+            else if (['error','stopped','idle','expired','warning'].includes(state)) currentCompanyName = '';
+            if (data.financialYear) currentFinancialYear = String(data.financialYear).trim();
+            else if (!currentCompanyName) currentFinancialYear = '';
+
+            document.getElementById('homeCompany').textContent = currentCompanyName || (state === 'error' ? 'Tally offline' : state === 'expired' ? 'Not connected' : 'TallyPrime');
+            homeFy.hidden = !currentFinancialYear;
+            homeFy.textContent = currentFinancialYear ? 'FY ' + currentFinancialYear : '';
+
+            const pillMap = {
+              connected: ['', 'Connected'],
+              running: ['offline', 'Connecting'],
+              warning: ['warning', 'No company'],
+              expired: ['warning', 'Reconnect'],
+              error: ['error', 'Offline'],
+              stopped: ['offline', 'Stopped'],
+              idle: ['offline', 'Not paired'],
+            };
+            const [cls, text] = pillMap[state] || ['offline', 'Checking'];
+            homeStatusPill.className = 'statusPill' + (cls ? ' ' + cls : '');
+            homeStatusText.textContent = text;
+            homeStatusPill.title = data.detail || data.title || text;
+
+            const needsCheck = ['error','stopped','idle','expired','warning'].includes(state);
             connectionCheckBtn.hidden = !needsCheck;
             connectionCheckBtn.textContent = 'Recheck connection';
             homeSetupBtn.hidden = matchingReady || state !== 'connected';
+            renderHomeHero();
             document.getElementById('statusAnnounce').textContent = (data.title || 'Connector') + ' ' + (data.detail || '');
           }
           ipcRenderer.on('status', (_event, data) => {
             setStatus(data);
-            // also refresh local panel header if open
             if(localPanel.classList.contains('open')) refreshLocalStatus();
           });
 
-          menuBtn.addEventListener('click', () => {
-            menu.style.display = menu.style.display === 'block' ? 'none' : 'block';
+          menuBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            menu.classList.toggle('open');
           });
           document.addEventListener('click', (e) => {
-            if(!menu.contains(e.target) && e.target !== menuBtn) menu.style.display='none';
+            if(!menu.contains(e.target) && e.target !== menuBtn) menu.classList.remove('open');
           });
           function showUpdates(){
-            menu.style.display='none';
+            menu.classList.remove('open');
             localPanel.classList.remove('open');
             duesPanel.classList.remove('open');
             updatesPanel.classList.add('open');
           }
           function showLedgerMatching(){
-            menu.style.display='none';
+            menu.classList.remove('open');
             updatesPanel.classList.remove('open');
             duesPanel.classList.remove('open');
             localPanel.classList.add('open');
             refreshLocalStatus();
           }
+
           let duesStatus = {};
           let duesRequestPending = false;
           let duesError = '';
           function renderDues(data = duesStatus){
             if (data.companyName !== duesStatus.companyName) duesError = '';
             duesStatus = data;
+            if (data.financialYear && !currentFinancialYear) {
+              currentFinancialYear = String(data.financialYear).trim();
+              homeFy.hidden = false;
+              homeFy.textContent = 'FY ' + currentFinancialYear;
+            }
             const checking = duesRequestPending || data.status === 'checking';
             const prepared = Boolean(data.checkedAt);
-            const ready = !checking && !duesError && !data.lastError && prepared;
-            document.getElementById('duesCompany').textContent = [data.companyName, data.financialYear].filter(Boolean).join(' · ');
-            document.getElementById('duesStatus').textContent = checking ? (data.progress || 'Checking Tally…')
-              : duesError || data.lastError || (prepared ? 'Last checked ' + fmtTime(data.checkedAt)
-                : data.status === 'no_company' ? 'Open a company in Tally Prime, then check customer dues.' : 'Customer dues have not been prepared.');
+            const hasErr = Boolean(duesError || data.lastError);
+            const ready = !checking && !hasErr && prepared;
+
+            document.getElementById('duesCompany').textContent = [data.companyName || currentCompanyName, data.financialYear || currentFinancialYear].filter(Boolean).join(' · ') || 'No company open';
+            document.getElementById('duesHeroTitle').textContent = checking ? 'Updating from Tally' : ready ? 'Customer dues ready' : hasErr ? 'Check needs attention' : 'Not prepared yet';
+            const duesPill = document.getElementById('duesPill');
+            duesPill.textContent = checking ? 'Checking…' : ready ? 'Up to date' : hasErr ? 'Error' : 'Not checked';
+            duesPill.className = 'freshnessPill ' + (checking ? 'checking' : ready ? '' : hasErr ? 'err' : 'stale');
+            const duesHeroIcon = document.getElementById('duesHeroIcon');
+            duesHeroIcon.className = 'steadyHeroIcon' + (hasErr ? ' err' : (!ready && !checking) ? ' warn' : '');
+
+            document.getElementById('duesStatus').textContent = checking
+              ? (data.progress || 'Reading vouchers, open bills, and balances from Tally…')
+              : (duesError || data.lastError || (prepared
+                ? 'Last checked ' + fmtTime(data.checkedAt) + '. Changes sync automatically when Tally is idle.'
+                : data.status === 'no_company'
+                  ? 'Open a company in TallyPrime, then click Check customer dues.'
+                  : 'Run once to cache Tally data locally for instant Cash Discounts and Payment Follow-ups.'));
+
+            const progressWrap = document.getElementById('duesProgressWrap');
+            progressWrap.hidden = !checking;
+            if (checking) document.getElementById('duesProgressText').textContent = data.progress || 'Reading Tally…';
+
+            const summaryRow = document.getElementById('duesSummaryRow');
+            const hasCounts = typeof data.customers === 'number' || typeof data.openBills === 'number';
+            summaryRow.hidden = !hasCounts;
+            if (hasCounts) {
+              const parts = [];
+              if (typeof data.customers === 'number') parts.push(formatCount(data.customers) + ' customers');
+              if (typeof data.openBills === 'number') parts.push(formatCount(data.openBills) + ' open bills');
+              document.getElementById('duesSummaryText').textContent = parts.join(' · ');
+            }
+
             const homeState = document.getElementById('homeDuesState');
-            homeState.textContent = checking ? 'Checking…' : ready ? 'Ready' : (duesError || data.lastError) ? 'Needs a check' : 'Not checked';
-            homeState.classList.toggle('ready', ready);
-            document.getElementById('homeDuesIcon').classList.toggle('ready', ready);
+            const homeSub = document.getElementById('homeDuesSub');
+            homeState.textContent = checking
+              ? 'Updating from Tally…'
+              : ready
+                ? ('Ready' + (data.checkedAt ? ' · Updated ' + fmtShortTime(data.checkedAt) : ''))
+                : hasErr ? 'Needs a check' : 'Not checked yet';
+            homeState.className = 'cardState' + (ready ? ' ready' : hasErr ? ' err' : '');
+            const homeDuesIcon = document.getElementById('homeDuesIcon');
+            homeDuesIcon.className = 'homeStatusIcon' + (ready ? ' ready' : hasErr ? ' err' : '');
+            if (hasCounts && ready) {
+              homeSub.hidden = false;
+              homeSub.textContent = formatCount(data.customers) + ' customers · ' + formatCount(data.openBills) + ' open bills';
+            } else if (hasErr) {
+              homeSub.hidden = false;
+              homeSub.textContent = (duesError || data.lastError || '').slice(0, 72);
+            } else {
+              homeSub.hidden = true;
+            }
+
             checkDuesBtn.textContent = prepared ? 'Check for changes' : 'Check customer dues';
             checkDuesBtn.disabled = checking;
             rebuildDuesBtn.hidden = !prepared;
             rebuildDuesBtn.disabled = checking;
+            renderHomeTask();
           }
+
           async function showDues(){
+            menu.classList.remove('open');
             localPanel.classList.remove('open');
             updatesPanel.classList.remove('open');
             duesPanel.classList.add('open');
@@ -1138,17 +1433,18 @@ function createWindow() {
           }
           ipcRenderer.on('customer-dues:status', (_event, status) => renderDues(status));
           document.getElementById('homeDuesCard').addEventListener('click', showDues);
+          menuCustomerDues.addEventListener('click', showDues);
           document.getElementById('duesBackBtn').addEventListener('click', () => duesPanel.classList.remove('open'));
           checkDuesBtn.addEventListener('click', () => checkDues(false));
           rebuildDuesBtn.addEventListener('click', () => checkDues(true));
-          menuLocalMatching.addEventListener('click', () => {
-            showLedgerMatching();
-          });
+          menuLocalMatching.addEventListener('click', showLedgerMatching);
           menuReconcile.addEventListener('click', () => {
             showLedgerMatching();
             runSteadySync({forceFull:true});
           });
           menuUpdates.addEventListener('click', showUpdates);
+          menuQuit.addEventListener('click', () => ipcRenderer.send('app:quit'));
+          homeUpdateNotice.addEventListener('click', showUpdates);
           backBtn.addEventListener('click', () => localPanel.classList.remove('open'));
           updatesBackBtn.addEventListener('click', () => updatesPanel.classList.remove('open'));
           homeSetupBtn.addEventListener('click', showLedgerMatching);
@@ -1165,16 +1461,17 @@ function createWindow() {
           });
           homeLedgerCard.addEventListener('click', showLedgerMatching);
           homeVectorCard.addEventListener('click', showLedgerMatching);
+
           let updateState = {phase:'idle'};
           function renderUpdate(state){
             updateState = state;
             const phase = state.phase;
             document.getElementById('updateTitle').textContent = ({available:'Update available',current:"You're up to date",installed:'Updated successfully',error:'Update needs attention',ready:'Ready to update',waiting:'Finish Tally work first',restarting:'Restarting connector',checking:'Checking for updates',downloading:'Downloading update',verifying:'Verifying update'})[phase] || 'Connector updates';
             document.getElementById('updateCopy').textContent = state.message || '';
-            document.querySelector('.updateVersion').textContent = 'Current version '+state.currentVersion;
+            document.getElementById('updateVersion').textContent = 'Current version ' + (state.currentVersion || '${CONNECTOR_VERSION}');
             const lastUpdated = document.getElementById('updateLastUpdated');
             lastUpdated.hidden = !state.lastUpdatedAt;
-            lastUpdated.textContent = state.lastUpdatedAt ? 'Last updated: '+fmtTime(state.lastUpdatedAt) : '';
+            lastUpdated.textContent = state.lastUpdatedAt ? 'Last updated: ' + fmtTime(state.lastUpdatedAt) : '';
             const busy = ['checking','downloading','verifying','restarting'].includes(phase);
             checkUpdatesBtn.disabled = busy;
             checkUpdatesBtn.textContent = busy ? (phase === 'downloading' ? 'Downloading… '+(state.progress || 0)+'%' : 'Please wait…')
@@ -1183,12 +1480,9 @@ function createWindow() {
             progress.hidden = !['downloading','verifying','ready','waiting','restarting'].includes(phase);
             progress.value = state.progress || 0;
             document.getElementById('updateNotice').textContent = ['ready','waiting','restarting'].includes(phase) ? 'Your connection and saved settings will be kept. Only the connector restarts.' : '';
-            menuUpdates.textContent = ['available','ready','waiting'].includes(phase) ? 'Connector updates · New update' : 'Connector updates';
-            menuBtn.title = ['available','ready','waiting'].includes(phase) ? 'A connector update is available' : 'More';
-            let badge = document.getElementById('homeUpdateNotice');
-            if(!badge){badge=document.createElement('button');badge.id='homeUpdateNotice';badge.className='updateAction';badge.addEventListener('click',showUpdates);document.getElementById('menuUpdates').closest('.moreWrap').parentElement.insertAdjacentElement('afterend',badge);}
-            badge.hidden = !['available','ready','waiting'].includes(phase);
-            badge.textContent = 'Connector update available · View update';
+            const hasUpdate = ['available','ready','waiting'].includes(phase);
+            menuUpdates.textContent = hasUpdate ? 'Connector updates · New' : 'Connector updates';
+            homeUpdateNotice.hidden = !hasUpdate;
           }
           ipcRenderer.on('updates:state',(_event,state)=>renderUpdate(state));
           ipcRenderer.invoke('updates:state').then(renderUpdate).catch(()=>{});
@@ -1204,18 +1498,17 @@ function createWindow() {
           });
           ipcRenderer.on('navigate:updates', showUpdates);
 
-          function fmtTime(iso){ if(!iso) return '—'; try{ return new Date(iso).toLocaleString([], {dateStyle:'medium',timeStyle:'short'}); }catch{ return iso; } }
-          function escapeHtml(value){ return String(value ?? '').replace(/[&<>'"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c])); }
-          function formatCount(value){ return Number(value||0).toLocaleString(); }
-
           async function refreshLocalStatus(){
             try{
               const s = await ipcRenderer.invoke('local-matching:getStatus');
               document.getElementById('localDbStatus').textContent = s.db.exists ? 'Local data ready' : 'Local data not created';
               document.getElementById('localDbPath').textContent = s.db.path || '';
               document.getElementById('companyIdentity').textContent = s.tally.companyName || 'Open a company in Tally';
-              if(s.tally.companyName) document.getElementById('homeCompany').textContent = s.tally.companyName;
-              document.getElementById('companyGuid').textContent = s.tally.companyGuid ? 'GUID: '+s.tally.companyGuid : (s.tally.companyName ? '' : 'Tally not reachable');
+              if(s.tally.companyName) {
+                currentCompanyName = s.tally.companyName;
+                document.getElementById('homeCompany').textContent = s.tally.companyName;
+              }
+              document.getElementById('companyGuid').textContent = s.tally.companyGuid ? 'GUID: '+s.tally.companyGuid : '';
               document.getElementById('ledgerCount').textContent = formatCount(s.ledgers.count);
               document.getElementById('lastSync').textContent = s.ledgers.lastSyncAt ? 'Updated '+fmtTime(s.ledgers.lastSyncAt) : 'Not updated yet';
               document.getElementById('syncState').textContent = s.ledgers.count ? 'Ready' : 'Not synced';
@@ -1225,16 +1518,15 @@ function createWindow() {
                 syncCountsEl.style.display='block';
                 syncCountsEl.textContent = sc.added+' added · '+sc.updated+' updated · '+sc.deleted+' removed';
               } else { syncCountsEl.style.display='none'; }
+
+              const ledgersReady = Boolean(s.ledgers.count);
               const homeLedgerState = document.getElementById('homeLedgerState');
-              const homeVectorState = document.getElementById('homeVectorState');
               const homeLedgerIcon = document.getElementById('homeLedgerIcon');
-              const homeVectorIcon = document.getElementById('homeVectorIcon');
-              homeLedgerState.textContent = s.ledgers.count ? formatCount(s.ledgers.count)+' available' : 'Not available';
-              homeLedgerIcon.classList.toggle('ready', Boolean(s.ledgers.count)); homeLedgerIcon.textContent = s.ledgers.count ? '✓' : '▦';
-              document.getElementById('homeTitle').textContent = s.ledgers.count ? 'Ledger matching is ready' : 'Finish ledger setup';
-              document.getElementById('homeCopy').textContent = s.ledgers.count ? 'Your ledger list and matching index are shown below.' : 'Import ledgers from the company currently open in Tally.';
-              document.getElementById('homeSetupBtn').textContent = s.ledgers.count ? 'Open ledger status' : 'Set up ledger matching';
-              // vector
+              homeLedgerState.textContent = ledgersReady ? formatCount(s.ledgers.count)+' ledgers' : 'Not synced';
+              homeLedgerState.className = 'cardState' + (ledgersReady ? ' ready' : '');
+              homeLedgerIcon.className = 'homeStatusIcon' + (ledgersReady ? ' ready' : '');
+              homeLedgerIcon.textContent = ledgersReady ? '✓' : '▦';
+
               const v = s.vector;
               const searchReady = v.status==='ready' && (v.vectorCount||0)>0;
               matchingReady = searchReady;
@@ -1249,6 +1541,7 @@ function createWindow() {
               document.getElementById('ledgerStep').hidden = steadyReady;
               document.getElementById('vectorStep').hidden = steadyReady;
               document.getElementById('ledgerSteady').hidden = !steadyReady;
+
               const vectorState = document.getElementById('vectorState');
               const indexed = Number(v.indexedCount || v.vectorCount || v.progress?.done || 0);
               const indexTotal = Number(v.progress?.total || s.ledgers.count || 0);
@@ -1260,16 +1553,27 @@ function createWindow() {
                     ? formatCount(indexed)+' of '+formatCount(indexTotal)+' indexed'
                     : s.ledgers.count ? 'Ready to index' : 'Waiting for ledgers';
               vectorState.style.color = v.error ? 'var(--danger)' : '';
-              homeVectorState.textContent = searchReady ? formatCount(indexed)+' ready' : v.status==='indexing' ? formatCount(indexed)+' of '+formatCount(indexTotal) : s.ledgers.count ? 'Needs preparation' : 'Not available';
-              homeVectorIcon.classList.toggle('ready', searchReady); homeVectorIcon.textContent = searchReady ? '✓' : '◇';
-              document.getElementById('homeSetupBtn').hidden = Boolean(searchReady) || currentConnectionState !== 'connected';
+
+              const homeVectorState = document.getElementById('homeVectorState');
+              const homeVectorIcon = document.getElementById('homeVectorIcon');
+              homeVectorState.textContent = searchReady ? formatCount(indexed)+' ready' : v.status==='indexing' ? formatCount(indexed)+' of '+formatCount(indexTotal) : s.ledgers.count ? 'Needs setup' : 'Not ready';
+              homeVectorState.className = 'cardState' + (searchReady ? ' ready' : v.error ? ' err' : '');
+              homeVectorIcon.className = 'homeStatusIcon' + (searchReady ? ' ready' : v.error ? ' err' : '');
+              homeVectorIcon.textContent = searchReady ? '✓' : '◇';
+
+              homeSetupBtn.hidden = Boolean(searchReady) || currentConnectionState !== 'connected';
+              if (v.status !== 'indexing') { activeVectorTask = null; renderHomeTask(); }
+
               if(steadyReady){
-                const steadyIcon = document.getElementById('steadyHeroIcon'); const steadyPill = document.getElementById('steadyFreshness');
-                steadyIcon.setAttribute('icon', hasChanges ? 'ph:bell-simple-ringing' : 'ph:check-bold');
-                document.getElementById('steadyHeroTitle').textContent = hasChanges ? (Number(sc.added||0) + Number(sc.updated||0)) + ' new or changed ledgers found' : formatCount(s.ledgers.count)+' ledgers matched';
-                steadyPill.textContent = hasChanges ? 'Sync recommended' : 'Up to date'; steadyPill.className = 'freshnessPill' + (hasChanges ? ' stale' : '');
-                document.getElementById('steadyHeroSub').textContent = hasChanges ? 'Sync again to include them in matching' : (s.ledgers.lastSyncAt ? 'Synced '+fmtTime(s.ledgers.lastSyncAt) : 'Synced recently');
-                document.getElementById('steadyVectorMeta').textContent = formatCount(indexed)+' of '+formatCount(indexTotal)+' vectors ready';
+                const steadyIcon = document.getElementById('steadyHeroIcon');
+                const steadyPill = document.getElementById('steadyFreshness');
+                steadyIcon.textContent = hasChanges ? '!' : '✓';
+                steadyIcon.className = 'steadyHeroIcon' + (hasChanges ? ' warn' : '');
+                document.getElementById('steadyHeroTitle').textContent = hasChanges ? (Number(sc.added||0) + Number(sc.updated||0)) + ' changed ledgers found' : formatCount(s.ledgers.count)+' ledgers synced';
+                steadyPill.textContent = hasChanges ? 'Sync recommended' : 'Up to date';
+                steadyPill.className = 'freshnessPill' + (hasChanges ? ' stale' : '');
+                document.getElementById('steadyHeroSub').textContent = hasChanges ? 'Sync again to include new ledgers in matching.' : (s.ledgers.lastSyncAt ? 'Last synced '+fmtTime(s.ledgers.lastSyncAt) : 'Synced recently');
+                document.getElementById('steadyVectorMeta').textContent = formatCount(indexed)+' of '+formatCount(indexTotal)+' ready';
                 steadySyncBtn.hidden = !hasChanges; steadyCheckBtn.hidden = hasChanges; steadyCheckBtn.disabled = false;
               }
               document.getElementById('vectorCount').textContent = v.vectorCount||0;
@@ -1277,16 +1581,6 @@ function createWindow() {
               progressEl.style.display = v.error ? 'block' : 'none';
               progressEl.textContent = v.error ? v.error : '';
               document.getElementById('lastVector').textContent = v.lastVectorisedAt ? 'Updated '+fmtTime(v.lastVectorisedAt) : 'Not indexed yet';
-              // Zvec ready pill for suggestion
-              const zr = document.getElementById('zvecReady');
-              if(zr){
-                const isReady = searchReady;
-                const detail = v.engineDetail && typeof v.engineDetail==='object' ? v.engineDetail.reason : v.engineDetail;
-                const zvecAvail = s.isZvecAvailable ? ' • Zvec pkg yes' : (s.zvecVersion ? '' : ' • Zvec pkg no');
-                zr.textContent = isReady ? 'Ready' : v.status==='error' ? 'Unavailable' : 'Not ready';
-                zr.title = v.error || '';
-                zr.className = isReady ? 'pill pillReady' : 'pill';
-              }
             }catch(e){
               document.getElementById('localDbStatus').textContent = 'Error: '+(e.message||String(e));
             }
@@ -1295,24 +1589,26 @@ function createWindow() {
           function setSyncState(state, isError){
             const el = document.getElementById('syncState');
             el.textContent = state;
-            el.style.color = isError ? '#be123c' : '#24140c';
+            el.style.color = isError ? 'var(--danger)' : 'var(--ink)';
           }
           function setVectorState(state, isError){
             const el = document.getElementById('vectorState');
             el.textContent = state;
-            el.style.color = isError ? '#be123c' : '#24140c';
+            el.style.color = isError ? 'var(--danger)' : 'var(--ink)';
           }
 
           ipcRenderer.on('local-matching:vector-progress', (_event, progress) => {
             const done = Number(progress?.done || 0);
             const total = Number(progress?.total || 0);
+            activeVectorTask = total > 0 && done < total ? { done, total } : null;
+            renderHomeTask();
             setVectorState(formatCount(done)+' of '+formatCount(total)+' indexed', false);
           });
 
           syncBtn.addEventListener('click', async () => {
             syncBtn.disabled=true; syncBtn.textContent='Updating…'; setSyncState('Reading ledgers from Tally…');
             try{
-              const r = await ipcRenderer.invoke('local-matching:sync');
+              await ipcRenderer.invoke('local-matching:sync');
               setSyncState('Ledger list updated successfully', false);
               await refreshLocalStatus();
             }catch(e){
@@ -1324,9 +1620,11 @@ function createWindow() {
             vectorBtn.disabled=true; vectorBtn.textContent='Updating…'; setVectorState('Starting…');
             try{
               const r = await ipcRenderer.invoke('local-matching:vectorise');
+              activeVectorTask = null; renderHomeTask();
               setVectorState(formatCount(r.vectorCount)+' of '+formatCount(r.vectorCount)+' indexed', false);
               await refreshLocalStatus();
             }catch(e){
+              activeVectorTask = null; renderHomeTask();
               setVectorState(e.message||String(e), true);
             } finally { vectorBtn.disabled=false; vectorBtn.textContent='Update index'; }
           });
@@ -1337,8 +1635,6 @@ function createWindow() {
             steadyProgress.style.display = 'block'; steadyProgress.textContent = forceFull ? 'Checking Tally for deleted ledgers…' : includeVectors ? 'Updating ledger data and matching…' : 'Checking Tally for ledger changes…';
             try{
               await ipcRenderer.invoke('local-matching:sync', {forceFull});
-              // The sync IPC automatically embeds only changed ledgers. Do not
-              // reopen Zvec and perform a second no-op vectorisation here.
               steadyProgress.style.display = 'none';
               await refreshLocalStatus();
             }catch(e){ steadyProgress.style.display = 'block'; steadyProgress.textContent = e.message || String(e); }
@@ -1347,8 +1643,7 @@ function createWindow() {
           steadyCheckBtn.addEventListener('click', () => runSteadySync());
           steadySyncBtn.addEventListener('click', () => runSteadySync({includeVectors:true}));
 
-          // initial refresh when panel opened via menu, also on load
-          setTimeout(()=>refreshLocalStatus(), 800);
+          setTimeout(()=>refreshLocalStatus(), 600);
           if(${process.argv.includes("--show-updates") ? "true" : "false"}) setTimeout(showUpdates, 900);
         </script>
       </body>
@@ -1385,6 +1680,7 @@ app.setName(CONNECTOR_NAME);
 app.setAppUserModelId(APP_USER_MODEL_ID);
 app.on("before-quit", () => {
   quitting = true;
+  if (tray && !tray.isDestroyed()) tray.destroy();
   void closeZvecCollections();
   if (runner && !runner.stopped) runner.stop("application quitting");
 });
@@ -1425,6 +1721,7 @@ if (!gotLock) {
       else mainWindow.maximize();
     });
     ipcMain.on("window:close", () => mainWindow?.close());
+    ipcMain.on("app:quit", () => { quitting = true; app.quit(); });
     // Local Matching IPC (read-only, persistent)
     try {
       ipcMain.handle("connection:recheck", async () => handleConnectionRecheck());
@@ -1475,6 +1772,7 @@ if (!gotLock) {
       );
     } catch (e) { appendLog(errPath, `Local Matching IPC failed: ${formatConnectorError(e)}`); }
     createWindow();
+    createTray();
     const protocolArg =
       process.argv.find((entry) => entry.startsWith(`${PROTOCOL_NAME}://`)) || pendingProtocolUrl;
     if (protocolArg) {

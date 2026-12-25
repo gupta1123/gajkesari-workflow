@@ -127,3 +127,28 @@ test("falls back to JSON when asked for it", () => {
   assert.equal(store.backend, "json");
   closeEvidenceStores();
 });
+
+for (const backend of backends) {
+  test(`${backend}: windowParsed maintains inverted ledger index across put, overwrite, and dropMissing`, () => {
+    const store = getEvidenceStore({ dir: tempDir(), companyName: "IndexCo", backend, compact: true });
+    store.reset({ companyName: "IndexCo", companyGuid: "ig1" });
+    const parse = (raw) => JSON.parse(raw);
+    const v1 = { t: "Sales", n: "1", d: "2026-04-05", o: 1, l: [["cust a", 10000, 1], ["sales", -10000, 0]] };
+    const v2 = { t: "Sales", n: "2", d: "2026-04-06", o: 2, l: [["cust b", 20000, 1], ["sales", -20000, 0]] };
+    store.put([
+      { key: "1", alterId: 1, date: "2026-04-05", xml: JSON.stringify(v1), parsed: v1 },
+      { key: "2", alterId: 2, date: "2026-04-06", xml: JSON.stringify(v2), parsed: v2 },
+    ]);
+    assert.deepEqual(store.windowParsed("2026-04-01", "2026-04-30", parse, new Set(["cust a"])).map(v => v.n), ["1"]);
+    assert.deepEqual(store.windowParsed("2026-04-01", "2026-04-30", parse, new Set(["cust b"])).map(v => v.n), ["2"]);
+    // Overwrite voucher 1 to move it to cust c
+    const v1Moved = { t: "Sales", n: "1", d: "2026-04-05", o: 1, l: [["cust c", 10000, 1]] };
+    store.put([{ key: "1", alterId: 3, date: "2026-04-05", xml: JSON.stringify(v1Moved), parsed: v1Moved }]);
+    assert.deepEqual(store.windowParsed("2026-04-01", "2026-04-30", parse, new Set(["cust a"])), []);
+    assert.deepEqual(store.windowParsed("2026-04-01", "2026-04-30", parse, new Set(["cust c"])).map(v => v.n), ["1"]);
+    // Drop voucher 2
+    assert.equal(store.dropMissing(new Set(["1"]), { from: "2026-04-01", to: "2026-04-30" }), 1);
+    assert.deepEqual(store.windowParsed("2026-04-01", "2026-04-30", parse, new Set(["cust b"])), []);
+    closeEvidenceStores();
+  });
+}
